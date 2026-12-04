@@ -47,7 +47,7 @@ _FIXED = frozenset({
 _PATTERNS = tuple(re.compile(pattern) for pattern in (
     r"\[IPC 오류\] (?:read|write|prepare|launch): (?:OSError|PermissionError|FileNotFoundError|UnicodeDecodeError)(?: winerror=[0-9]{1,5})?(?: errno=[0-9]{1,5})?",
     r"\[시작\] CSV Exporter v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:-RC[0-9]{1,3})? · 데이터 백업 시작",
-    r"\[참조 데이터\] 갱신 실패 원인: (?:응답 용량 제한 초과|API HTTP 응답 오류|네트워크 연결 오류|파일 입출력 오류|참조 자료 검증 실패)",
+    r"\[참조 데이터\] 갱신 실패 원인: (?:응답 용량 제한 초과|API HTTP 응답 오류|네트워크 연결 오류|파일 입출력 오류|참조 자료 검증 실패|로컬 참조 확인 실패)(?: · stage=(?:local-cache|configuration|metadata|cache|download|install|activate|developer-local)(?: winerror=[0-9]{1,5})?(?: errno=[0-9]{1,5})?)?",
     r"\[참조 데이터\] (?:갱신 완료|최신|로컬|캐시|내장|갱신 불가 · 기존 데이터 사용|확인 완료) · [0-9a-f]{12}",
     rf"\[수집\] {_LABEL} 데이터 수신 · (?:[0-9]|1[0-3])/13종",
     rf"\[정리\] 인형 {_COUNT}건, 무기 {_COUNT}건, 파츠 {_COUNT}건, 공용키 {_COUNT}건, 리몰딩 {_COUNT}건, 아이템 {_COUNT}건",

@@ -10,6 +10,7 @@ import http.client
 import os
 import re
 import tempfile
+import time
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -41,6 +42,44 @@ def _failure_code(exc):
         return 'io-error'
     return 'validation-error'
 
+
+_PHASES = frozenset({'local-cache', 'configuration', 'metadata', 'cache', 'download', 'install', 'activate', 'developer-local'})
+
+
+def failure_detail(exc, phase):
+    if phase not in _PHASES:
+        raise ValueError('unknown reference phase')
+    parts = ['stage=' + phase]
+    for key in ('winerror', 'errno'):
+        value = getattr(exc, key, None)
+        if type(value) is int and 0 <= value <= 99999:
+            parts.append(f'{key}={value}')
+    return ' '.join(parts)
+
+
+def _io_path(path):
+    """Use extended absolute Win32 paths independently of LongPathsEnabled."""
+    path = Path(path)
+    if os.name != 'nt':
+        return path
+    value = os.path.abspath(path)
+    if value.startswith('\\\\?\\'):
+        return Path(value)
+    if value.startswith('\\\\'):
+        return Path('\\\\?\\UNC\\' + value[2:])
+    return Path('\\\\?\\' + value)
+
+
+def _replace(source, target):
+    for attempt in range(5):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            if attempt == 4 or getattr(exc, 'winerror', None) not in (5, 32, 33):
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
 _FAILURES = (OSError, ValueError, TypeError, KeyError, ArithmeticError, EOFError, RecursionError, http.client.HTTPException)
 SEED_INDEX = Path(__file__).resolve().parent / "reference_seed" / "reference_data.json"
 
@@ -51,6 +90,7 @@ class Selection:
     identity: str
     status: str
     failure_code: str = ""
+    failure_detail: str = ""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -109,13 +149,13 @@ def _encoded(entry):
 
 def _atomic(path, raw):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix='.reference-', dir=path.parent)
+    fd, name = tempfile.mkstemp(prefix='.r-', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(raw)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(name, path)
+        _replace(name, path)
     finally:
         try:
             Path(name).unlink(missing_ok=True)
@@ -124,6 +164,18 @@ def _atomic(path, raw):
 
 
 def _version_path(cache, entry):
+    return cache / 'v3' / entry['sha256'] / 'reference_data.json'
+
+
+def _previous_version_path(cache, entry):
+    return cache / 'versions' / entry['sha256'] / 'reference_data.json'
+
+
+def _compact_entry(entry):
+    return {**entry, 'file': 'pack.zip'}
+
+
+def _legacy_version_path(cache, entry):
     return cache / 'versions' / entry['reference_sha256'] / entry['sha256'] / 'reference_data.json'
 
 
@@ -175,11 +227,12 @@ def _read_entry(path):
 
 
 def _install(cache, entry, raw):
+    entry = _compact_entry(entry)
     index = _version_path(cache, entry)
     index.parent.mkdir(parents=True, exist_ok=True)
     # Never overwrite a previously valid snapshot. Repair a corrupt one only
     # after the replacement has passed verification in a private directory.
-    with tempfile.TemporaryDirectory(prefix='.reference-stage-', dir=cache) as stage:
+    with tempfile.TemporaryDirectory(prefix='.s-', dir=cache) as stage:
         stage = Path(stage)
         (stage / entry['file']).write_bytes(raw)
         (stage / 'reference_data.json').write_bytes(_encoded(entry))
@@ -199,30 +252,37 @@ def _install(cache, entry, raw):
 
 
 def _local(cache):
-    # Active snapshot first, then local manual pack, then shipped approved
-    # pack. Copy the seed into the versioned cache so app upgrades retain it.
+    # Prefer compact cache; migrate legacy by verified copy, retaining original.
     invalid = False
-    for pointer, active in ((cache / 'active.json', True), (cache / 'reference_data.json', False), (SEED_INDEX, False)):
+    for pointer, active in ((cache / 'active.json', True), (cache / 'reference_data.json', False), (_io_path(SEED_INDEX), False)):
         try:
             entry = _read_entry(pointer)
-            index = _version_path(cache, entry) if active else pointer
-            if _read_entry(index) != entry:
-                raise ValueError('cached index mismatch')
-            snap = _validate(index)
-            if not active:
+        except _FAILURES:
+            try:
+                invalid |= pointer.exists()
+            except OSError:
+                invalid = True
+            continue
+        candidates = (_version_path(cache, entry), _previous_version_path(cache, entry), _legacy_version_path(cache, entry)) if active else (pointer,)
+        for index in candidates:
+            try:
+                local_entry = _read_entry(index)
+                if _compact_entry(local_entry) != _compact_entry(entry):
+                    raise ValueError('cached index mismatch')
+                snap = _validate(index)
+            except _FAILURES:
+                continue
+            if index != _version_path(cache, entry):
                 try:
                     cache.mkdir(parents=True, exist_ok=True)
-                    with (index.parent / entry['file']).open('rb') as f:
+                    with (index.parent / local_entry['file']).open('rb') as f:
                         raw = f.read(entry['bytes'] + 1)
                     selected = _install(cache, entry, raw)
-                    return Selection(selected.index, snap.sha256, 'fallback' if invalid else 'local')
+                    return Selection(selected.index, snap.sha256, 'fallback' if invalid else ('cached' if active else 'local'))
                 except _FAILURES:
-                    # Read-only installations may still use the validated seed.
-                    pass
+                    pass  # Retain validated read-only legacy/seed.
             return Selection(index, snap.sha256, 'fallback' if invalid else ('cached' if active else 'local'))
-        except _FAILURES:
-            invalid |= pointer.exists()
-            continue
+        invalid = True
     return Selection(None, BASELINE_SHA256, 'fallback' if invalid else 'baseline')
 
 
@@ -252,10 +312,26 @@ def _approved(base, get):
             or ('reference_static_code_sha256' in manifest and
                 approval['static_code_sha256'] != manifest['reference_static_code_sha256'])):
         raise ValueError('reference approval mismatch')
-    immutable = parse_index(get(prefix + identity + '/reference_data.json', MAX_REFERENCE_INDEX))
-    if immutable != entry:
-        raise ValueError('reference index mismatch')
-    return prefix, entry
+    compact = ref.get('compact_path')
+    paths = manifest.get('exporter_reference_packs')
+    if paths is None:
+        immutable = parse_index(get(prefix + identity + '/reference_data.json', MAX_REFERENCE_INDEX))
+        if immutable != entry:
+            raise ValueError('reference index mismatch')
+    elif not isinstance(paths, dict) or not compact or paths.get(identity) != compact or entry['file'] != 'pack.zip':
+        raise ValueError('invalid compact reference map')
+    if compact is not None:
+        table = manifest['source_table_version']
+        if not isinstance(table, str) or not re.fullmatch(r'[0-9]{1,16}', table):
+            raise ValueError('invalid compact table version')
+        expected = f'table/{table}/{entry["sha256"][:16]}/'
+        if compact != 'exporter-reference/' + expected:
+            raise ValueError('invalid compact archive path')
+        alias = parse_index(get(prefix + expected + 'reference_data.json', MAX_REFERENCE_INDEX))
+        if alias != _compact_entry(entry):
+            raise ValueError('compact reference index mismatch')
+        return prefix, entry, expected + 'pack.zip'
+    return prefix, entry, identity + '/' + entry['file']
 
 
 def _local_approved_index(manifest_path):
@@ -274,8 +350,10 @@ def _local_approved_index(manifest_path):
         if len(data) > limit:
             raise ReferenceResponseTooLarge('local metadata too large')
         return data
-    _, entry = _approved(base, get)
-    index = (root / 'exporter-reference' / entry['reference_sha256'] / 'reference_data.json').resolve()
+    _, entry, relative = _approved(base, get)
+    index = (root / 'exporter-reference' / Path(relative).parent / 'reference_data.json').resolve()
+    # Older dual-layout API pointers still name the legacy ZIP.
+    entry = _compact_entry(entry) if Path(relative).name == 'pack.zip' else entry
     if not index.is_relative_to(root) or not (index.parent / entry['file']).resolve().is_relative_to(root):
         raise ValueError('local API reference escapes root')
     if _read_entry(index) != entry:
@@ -285,7 +363,7 @@ def _local_approved_index(manifest_path):
 
 def select_local(root, index):
     """Use a trusted explicit index or API manifest, isolated from online cache."""
-    index = Path(index).resolve()
+    index = _io_path(Path(index).absolute()).resolve()
     approved_entry = None
     if index.name == 'manifest.json':
         index, approved_entry = _local_approved_index(index)
@@ -296,7 +374,7 @@ def select_local(root, index):
         raise ValueError('local reference identity mismatch')
     with (index.parent / entry['file']).open('rb') as f:
         raw = f.read(entry['bytes'] + 1)
-    cache = Path(root) / 'reference_test_data'
+    cache = _io_path(root) / 'reference_test_data'
     cache.mkdir(parents=True, exist_ok=True)
     selected = _install(cache, entry, raw)
     return Selection(selected.index, selected.identity, 'developer-local')
@@ -304,26 +382,34 @@ def select_local(root, index):
 
 def refresh(root, *, get=_get, local_index=None):
     """Select one immutable index before the helper starts; never network in helper."""
-    root = Path(root)
+    root = _io_path(root)
     if local_index is not None:
         return select_local(root, local_index)
     cache = root / 'reference_data'
-    fallback = _local(cache)
+    fallback = Selection(None, BASELINE_SHA256, 'baseline')
+    phase = 'local-cache'
     try:
+        fallback = _local(cache)
+        phase = 'configuration'
         base = configured_base(root)
         if not base:
             return fallback
-        prefix, entry = _approved(base, get)
+        phase = 'metadata'
+        prefix, entry, download_path = _approved(base, get)
+        phase = 'cache'
         cache.mkdir(parents=True, exist_ok=True)
         index = _version_path(cache, entry)
         try:
-            if _read_entry(index) != entry:
+            if _read_entry(index) != _compact_entry(entry):
                 raise ValueError('cached index mismatch')
             snap = _validate(index)
         except _FAILURES:
-            raw = get(prefix + entry['reference_sha256'] + '/' + entry['file'], entry['bytes'])
+            phase = 'download'
+            raw = get(prefix + download_path, entry['bytes'])
+            phase = 'install'
             return _install(cache, entry, raw)
-        _atomic(cache / 'active.json', _encoded(entry))
+        phase = 'activate'
+        _atomic(cache / 'active.json', _encoded(_compact_entry(entry)))
         return Selection(index, snap.sha256, 'current')
     except _FAILURES as exc:
-        return Selection(fallback.index, fallback.identity, 'fallback', _failure_code(exc))
+        return Selection(fallback.index, fallback.identity, 'fallback', _failure_code(exc), failure_detail(exc, phase))

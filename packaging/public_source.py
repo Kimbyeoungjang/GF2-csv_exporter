@@ -49,7 +49,7 @@ def collect(root=ROOT):
     runpy.run_path(str(root / "packaging/release_identity.py"))["release_version"](root)
     paths = [root / n for n in sorted(ROOT_FILES) if (root / n).exists()]
     paths.append(root / 'packaging/windows-build-lock.txt')
-    for folder, extensions in (('packaging', {'.py', '.spec'}),
+    for folder, extensions in (('packaging', {'.py', '.spec', '.manifest'}),
                                ('tests', {'.py'}), (PACKAGE, {'.py'})):
         directory = root / folder
         if not stat.S_ISDIR(plain(directory).st_mode):

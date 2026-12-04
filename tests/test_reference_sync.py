@@ -70,7 +70,7 @@ def test_shipped_pack_and_no_network(tmp_path, api):
     offline(tmp_path)
     result = sync.refresh(tmp_path, get=get)
     assert result.status == 'local' and result.identity == e['reference_sha256']
-    assert result.index.is_file() and 'versions' in result.index.parts
+    assert result.index.is_file() and 'v3' in result.index.parts
     assert sync.refresh(tmp_path, get=get).status == 'cached'
     assert not requests
 
@@ -133,7 +133,7 @@ def test_seed_recovery_corrupt_cache(tmp_path, api):
     e, _, _, get = api
     offline(tmp_path)
     old = sync.refresh(tmp_path, get=get)
-    pack = old.index.parent / e['file']
+    pack = old.index.parent / 'pack.zip'
     pack.write_bytes(b'invalid')
     recovered = sync.refresh(tmp_path,get=get)
     assert recovered.status == 'fallback'

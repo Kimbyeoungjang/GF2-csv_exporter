@@ -1,4 +1,4 @@
-"""Optional, user-approved GitHub Release updater for the frozen Windows Exporter.
+"""Automatic, verified GitHub Release updater for the frozen Windows Exporter.
 
 Only the GUI/runtime and fixed release documentation files are replaced. Existing CSV,
 packet backup, settings and logs are never touched. Downloads are staged and

@@ -38,7 +38,7 @@ from .session_lock import SessionLock, SessionBusy, gui_lock, capture_lock
 from .ipc import ipc_root
 from .capture import passive_capture_preflight
 from .ipc import cleanup_stale_ipc, control_path_for, event_path_for, read_events, write_control, prepare_event, ipc_error_label
-from .reference_sync import refresh as refresh_reference
+from .reference_sync import refresh as refresh_reference, failure_detail
 from .local_reference_settings import KEY as LOCAL_REF_KEY, LocalReferenceSettings
 from .update_check import configured_repository, fetch_latest_release, is_newer_version
 from . import __version__
@@ -117,6 +117,7 @@ class PacketExporterWindow(QMainWindow):
         self._helper_exited = False
         self._update_check_started = False
         self._manual_update_check = False
+        self._pending_release = None
         self._updating = False
         self._reference_checking = False
         self._closing = False
@@ -243,7 +244,7 @@ class PacketExporterWindow(QMainWindow):
 
     def start_update_check(self, *, manual: bool = False) -> None:
         """Network work runs in a daemon thread, never on the Qt GUI thread."""
-        if self._update_check_started or self._updating or self._reference_checking:
+        if self._closing or self._update_check_started or self._updating or self._reference_checking or self._capture_active:
             return
         repository = configured_repository()
         if not repository:
@@ -274,29 +275,41 @@ class PacketExporterWindow(QMainWindow):
             if manual:
                 QMessageBox.information(self, "업데이트 확인", "현재 최신 버전입니다.")
             return
-        if self._capture_active or self._reference_checking:
-            if manual:
-                QMessageBox.information(self, "업데이트 확인", "캡처가 끝난 후 업데이트할 수 있습니다.")
+        if self._closing:
             return
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle("업데이트 확인")
-        dialog.setText(f"새 버전 {release.version}이 있습니다.")
-        dialog.setInformativeText(f"현재 버전: {__version__}\n\n설치할까요? 나중에 설치해도 계속 사용할 수 있습니다.")
-        install = None
         if getattr(sys, "frozen", False) and automatic_update_available(release):
-            install = dialog.addButton("업데이트", QMessageBox.ButtonRole.AcceptRole)
-        else:
-            dialog.setInformativeText("릴리스 페이지에서 수동으로 설치할 수 있습니다.")
-        page = dialog.addButton("릴리스 페이지", QMessageBox.ButtonRole.ActionRole)
-        dialog.addButton("나중에", QMessageBox.ButtonRole.RejectRole)
-        dialog.exec()
-        if dialog.clickedButton() is page:
-            QDesktopServices.openUrl(QUrl(release.page_url))
-        elif install is not None and dialog.clickedButton() is install:
+            if self._capture_active or self._reference_checking or self._helper_process is not None:
+                self._pending_release = release
+                self.update_btn.setEnabled(False)
+                return
+            self._pending_release = None
+            self._download_update(release)
+            return
+        # Never auto-install a source build or an unverified asset.
+        if manual:
+            dialog = QMessageBox(self)
+            dialog.setWindowTitle("업데이트 확인")
+            dialog.setText(f"새 버전 {release.version}이 있습니다.")
+            dialog.setInformativeText("자동 설치 조건을 충족하지 않아 릴리스 페이지에서 수동 설치해야 합니다.")
+            page = dialog.addButton("릴리스 페이지", QMessageBox.ButtonRole.ActionRole)
+            dialog.addButton("닫기", QMessageBox.ButtonRole.RejectRole)
+            dialog.exec()
+            if dialog.clickedButton() is page:
+                QDesktopServices.openUrl(QUrl(release.page_url))
+        elif not self._capture_active and not self._reference_checking:
+            self.status_label.setText(f"새 버전 {release.version} · 수동 설치 필요")
+
+    def _resume_pending_update(self) -> None:
+        if self._closing or self._capture_active or self._reference_checking or self._helper_process is not None:
+            return
+        release = self._pending_release
+        if release is not None:
+            self._pending_release = None
+            self.update_btn.setEnabled(True)
             self._download_update(release)
 
     def _download_update(self, release) -> None:
-        if self._capture_active or self._updating or self._reference_checking:
+        if self._closing or self._capture_active or self._updating or self._reference_checking or self._helper_process is not None:
             return
         try:
             with capture_lock():
@@ -488,6 +501,8 @@ class PacketExporterWindow(QMainWindow):
         def worker():
             try:
                 result = refresh_reference(root, local_index=local_index)
+            except (OSError, ValueError) as exc:
+                result = ("local-error", failure_detail(exc, "developer-local"))
             except Exception:
                 result = None
             self._update_signals.reference_ready.emit(result)
@@ -502,8 +517,12 @@ class PacketExporterWindow(QMainWindow):
         self.update_btn.setEnabled(not self._update_check_started)
         self.save_debug_checkbox.setEnabled(True)
         self.local_reference_button.setEnabled(True)
-        if selection is None:
+        if selection is None or isinstance(selection, tuple):
             self.status_label.setText("참조 데이터 확인 실패 · 다시 시도하세요.")
+            if isinstance(selection, tuple):
+                self.activity_log.append("[참조 데이터] 갱신 실패 원인: 로컬 참조 확인 실패 · " + selection[1])
+            if getattr(self, "_pending_release", None) is not None:
+                self._resume_pending_update()
             return
         self._reference_index = selection.index
         self._reference_identity = selection.identity
@@ -515,6 +534,8 @@ class PacketExporterWindow(QMainWindow):
             self._discard_unstarted_capture()
             self.status_label.setText("캡처 준비 실패 · 저장 폴더 및 권한을 확인하세요.")
             self.activity_log.append(ipc_error_label(exc, "prepare"))
+            if getattr(self, "_pending_release", None) is not None:
+                self._resume_pending_update()
 
     def _discard_unstarted_capture(self) -> None:
         # Only called when no helper was started. Do not touch backup files.
@@ -569,7 +590,8 @@ class PacketExporterWindow(QMainWindow):
                          "network-error": "네트워크 연결 오류", "io-error": "파일 입출력 오류",
                          "validation-error": "참조 자료 검증 실패"}.get(selection.failure_code)
         if failure_label:
-            self.activity_log.append(f"[참조 데이터] 갱신 실패 원인: {failure_label}")
+            detail = getattr(selection, "failure_detail", "")
+            self.activity_log.append(f"[참조 데이터] 갱신 실패 원인: {failure_label}" + (f" · {detail}" if detail else ""))
         self.activity_log.append("[설정] 디버그 데이터: " + ("생성" if self.save_debug_checkbox.isChecked() else "생성 안 함"))
         self.activity_log.append("[준비] 관리자 캡처 도구 실행 및 게임 연결 확인 중")
         self.status_label.setText("캡처 도구 시작 중…")
@@ -944,6 +966,8 @@ class PacketExporterWindow(QMainWindow):
         if self._quit_after_helper_exit:
             self.start_button.setEnabled(False)
             QTimer.singleShot(250, QApplication.instance().quit)
+        elif getattr(self, "_pending_release", None) is not None:
+            self._resume_pending_update()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         if self._updating:
@@ -1001,6 +1025,10 @@ def main(argv: list[str] | None = None) -> int:
                     window.show()
                     # Startup must never wait for GitHub.
                     QTimer.singleShot(700, window.start_update_check)
+                    update_timer = QTimer(window)
+                    update_timer.setInterval(30 * 60 * 1000)
+                    update_timer.timeout.connect(window.start_update_check)
+                    update_timer.start()
                     return int(app.exec())
             finally:
                 # Unique path is never reused, so deleting it cannot split a lock.

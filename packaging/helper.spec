@@ -48,5 +48,6 @@ exe = EXE(
     console=False,
     disable_windowed_traceback=True,
     argv_emulation=False,
+    manifest=os.path.join(SPEC_DIR, "helper.manifest"),
     uac_admin=True,
 )

@@ -54,6 +54,7 @@ exe = EXE(
     console=False,
     disable_windowed_traceback=True,
     argv_emulation=False,
+    manifest=os.path.join(SPEC_DIR, "packet.manifest"),
     uac_admin=False,
 )
 coll = COLLECT(
