@@ -26,20 +26,20 @@ def test_exit_status(terminal,saved,expected):
 # Run the real GUI method bodies with lightweight stand-ins, without requiring Qt.
 ROOT=Path(__file__).resolve().parents[1]
 def fake_window(path, *, exited=False, now=1, events=None):
-    from gfl2_packet_csv.ipc import read_events
+    from gfl2_packet_csv.ipc import read_events, ipc_error_label
     src=ast.parse((ROOT/'src/gfl2_packet_csv/gui.py').read_text())
     cls=next(n for n in src.body if isinstance(n,ast.ClassDef) and n.name=='PacketExporterWindow')
     names={'_poll_helper_events','_finish_helper_session','_release_helper_session','_handle_helper_event'}
     methods=[n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in names]
     module=ast.Module(body=methods,type_ignores=[])
     from gfl2_packet_csv.account_export_scope import ACCOUNT_LABELS
-    env={'ACCOUNT_LABELS':ACCOUNT_LABELS,'time':SimpleNamespace(monotonic=lambda:now),'exit_status':exit_status,'read_events':read_events}
+    env={'ACCOUNT_LABELS':ACCOUNT_LABELS,'time':SimpleNamespace(monotonic=lambda:now),'exit_status':exit_status,'read_events':read_events,'ipc_error_label':ipc_error_label}
     exec(compile(module,'gui_methods','exec'),env)
     Window=type('Window',(),{name:env[name] for name in names})
     w=Window(); w._control_path=path.with_suffix(".control"); w._event_path=path; w._event_offset=0; w._polling_events=False; w._capture_active=True
     w._helper_process=Mock(); w._helper_process.exited.return_value=exited
     w._terminal_status=None; w._backup_saved=False; w._wait_error_reported=False; w._helper_started_at=0
-    w._capture_ready=False; w._cancel_requested=False; w._startup_timeout_reported=False; w._exit_read_errors=0
+    w._capture_ready=False; w._cancel_requested=False; w._startup_timeout_reported=False; w._exit_read_errors=0; w._last_ipc_read_error=None
     w._quit_after_helper_exit=False; w._completion_ack_sent=False
     for name in ('activity_log','status_label','start_button','stop_button','save_debug_checkbox','local_reference_button','_ipc_timer','_save_session_log','_cancel_capture'):
         setattr(w,name,Mock())
@@ -91,3 +91,19 @@ def test_rollback_script_checks_errors_before_relaunch():
     assert 'Destination occupied' in rollback and 'Backup missing' in rollback
     assert 'Get-Process -Id $AppPid' in rollback
     assert 'Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction Stop' in rollback
+
+
+def test_ipc_permission_error_does_not_skip_startup_deadline(tmp_path):
+    path = tmp_path / 'events'; path.touch()
+    w = fake_window(path, now=31)
+    exc = PermissionError(13, 'PRIVATE'); exc.winerror = 5
+    w._poll_helper_events.__func__.__globals__['read_events'] = Mock(side_effect=exc)
+    w._poll_helper_events(); w._poll_helper_events()
+    w._cancel_capture.assert_called_once()
+    lines = [x.args[0] for x in w.activity_log.append.call_args_list]
+    assert sum('IPC 오류' in line for line in lines) == 1
+    assert 'winerror=5' in lines[0] and 'PRIVATE' not in lines[0]
+    assert w._capture_active
+    w._helper_process.exited.return_value = True
+    w._poll_helper_events(); w._poll_helper_events(); w._poll_helper_events()
+    assert not w._capture_active

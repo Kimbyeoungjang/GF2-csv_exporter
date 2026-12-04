@@ -63,7 +63,7 @@ def _windows_open_parameters(flags: int) -> tuple[int, int]:
     return access, disposition  # CREATE_NEW / OPEN_ALWAYS / OPEN_EXISTING
 
 
-def _open_windows_fd(path: Path, flags: int) -> int:
+def _open_windows_fd(path: Path, flags: int, *, share_delete: bool = False) -> int:
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -86,7 +86,7 @@ def _open_windows_fd(path: Path, flags: int) -> int:
     kernel.CloseHandle.restype = wintypes.BOOL
     # No FILE_SHARE_DELETE: a live lock must not be unlinked and recreated.
     # OPEN_REPARSE_POINT prevents following the final path component only.
-    handle = kernel.CreateFileW(str(path), access, 3, None, disposition,
+    handle = kernel.CreateFileW(str(path), access, 7 if share_delete else 3, None, disposition,
                                 0x00200000 | 0x80, None)
     if handle is None or handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -106,15 +106,15 @@ def _open_windows_fd(path: Path, flags: int) -> int:
     return fd
 
 
-def _open_native_fd(path: Path, flags: int) -> int:
+def _open_native_fd(path: Path, flags: int, *, share_delete: bool = False) -> int:
     if os.name == "nt":
-        return _open_windows_fd(path, flags)
+        return _open_windows_fd(path, flags, share_delete=share_delete)
     return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) |
                    getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
 
 
 @contextmanager
-def open_ipc_fd(path: Path, flags: int):
+def open_ipc_fd(path: Path, flags: int, *, share_delete: bool = False):
     """Non-destructive open, leaf no-follow and pre/post identity checks.
 
     Ancestor checks are not atomic; this does not establish a Windows ACL boundary.
@@ -122,7 +122,10 @@ def open_ipc_fd(path: Path, flags: int):
     path = Path(path)
     _validate_open_flags(flags)
     before = check_ipc_file(path, missing_ok=bool(flags & os.O_CREAT))
-    fd = _open_native_fd(path, flags)
+    if share_delete and (flags != os.O_RDONLY or not path.name.endswith(".control")):
+        raise ValueError("delete sharing is only permitted for control readers")
+    fd = (_open_native_fd(path, flags, share_delete=True) if share_delete
+          else _open_native_fd(path, flags))
     try:
         opened = _plain(os.fstat(fd))
         current = check_ipc_file(path)
@@ -142,14 +145,15 @@ def validate_session_paths(event: Path, control: Path, lease: Path | None) -> No
         raise OSError("invalid IPC session paths")
     if lease is None or lease.parent != root or not re.fullmatch(r"[0-9a-f]{32}\.owner\.lock", lease.name):
         raise OSError("invalid IPC owner lease")
-    check_ipc_file(event, missing_ok=True)
+    check_ipc_file(event)
     check_ipc_file(control, missing_ok=True)
     check_ipc_file(lease)
 
 
 class IpcEventWriter:
-    def __init__(self, event_path: Path):
+    def __init__(self, event_path: Path, *, create: bool = True):
         self.event_path = Path(event_path)
+        self._create = create
         check_directory_chain(self.event_path.parent)
         self._lock = threading.Lock()
 
@@ -157,7 +161,7 @@ class IpcEventWriter:
         record = {"type": event_type, **payload}
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         with self._lock:
-            with open_ipc_fd(self.event_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT) as fd:
+            with open_ipc_fd(self.event_path, os.O_WRONLY | os.O_APPEND | (os.O_CREAT if self._create else 0)) as fd:
                 with os.fdopen(fd, "a", encoding="utf-8", newline="\n", closefd=False) as fp:
                     fp.write(line)
                     fp.flush()
@@ -179,13 +183,44 @@ def control_path_for(token: str) -> Path:
     return ipc_root() / f"{token}.control"
 
 
+def prepare_event(path: Path) -> None:
+    """Create an IPC file with the GUI token, never replace an existing file."""
+    with open_ipc_fd(path, os.O_RDWR | os.O_CREAT | os.O_EXCL):
+        pass
+
+
+def ipc_error_label(exc: BaseException, operation: str) -> str:
+    """Fixed operation and numeric OS codes only; never paths or error text."""
+    if operation not in {"read", "write", "prepare", "launch"}:
+        raise ValueError("invalid IPC operation")
+    kind = type(exc).__name__
+    if kind not in {"OSError", "PermissionError", "FileNotFoundError", "UnicodeDecodeError"}:
+        kind = "OSError"
+    codes = []
+    for name in ("winerror", "errno"):
+        value = getattr(exc, name, None)
+        if type(value) is int and 0 <= value <= 99999:
+            codes.append(f"{name}={value}")
+    return f"[IPC 오류] {operation}: {kind}" + (" " + " ".join(codes) if codes else "")
+
+
 def write_control(path: Path, command: str) -> None:
     path = Path(path)
     check_ipc_file(path, missing_ok=True)
     if command not in {"cancel", "terminate", "leave_game"}:
         raise ValueError("invalid IPC command")
-    with atomic_output(path) as tmp:
-        tmp.write_text(str(command).strip() + "\n", encoding="utf-8")
+    for attempt in range(5):
+        check_ipc_file(path, missing_ok=True)
+        try:
+            with atomic_output(path) as tmp:
+                tmp.write_text(command + "\n", encoding="utf-8")
+            return
+        except OSError as exc:
+            # Windows may temporarily deny replacement while a reader or AV
+            # has the destination open. Do not retry unrelated I/O failures.
+            if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                raise
+            time.sleep(0.02 * (attempt + 1))
 
 
 def read_events(path: Path, offset: int) -> tuple[int, list[dict[str, Any]]]:
@@ -208,7 +243,7 @@ def read_events(path: Path, offset: int) -> tuple[int, list[dict[str, Any]]]:
 
 def read_control(path: Path) -> str:
     try:
-        with open_ipc_fd(path, os.O_RDONLY) as fd:
+        with open_ipc_fd(path, os.O_RDONLY, share_delete=True) as fd:
             raw = os.read(fd, 65)
         if len(raw) > 64:
             return ""

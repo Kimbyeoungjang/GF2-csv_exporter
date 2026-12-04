@@ -14,6 +14,7 @@ def paths(tmp_path, monkeypatch):
     root = ipc.ipc_root()
     token = 'a' * 32
     event = ipc.event_path_for(token)
+    ipc.prepare_event(event)
     control = ipc.control_path_for(token)
     lease = root / ('b' * 32 + '.owner.lock')
     lease.touch()
@@ -48,6 +49,7 @@ def test_link_rejected_for_event_control_and_lock(paths, tmp_path, kind):
     event, control, lease = paths
     target = tmp_path / 'target.txt'; target.write_text('cancel')
     lease.unlink()
+    event.unlink()
     for path in paths:
         try:
             if kind == 'symlink': path.symlink_to(target)
@@ -74,6 +76,7 @@ def test_root_link_rejected(tmp_path, monkeypatch):
 def test_special_file_rejected(paths):
     event, _, _ = paths
     if not hasattr(os, 'mkfifo'): pytest.skip('FIFO unavailable')
+    event.unlink()
     os.mkfifo(event)
     with pytest.raises(OSError): ipc.IpcEventWriter(event).emit('start')
 

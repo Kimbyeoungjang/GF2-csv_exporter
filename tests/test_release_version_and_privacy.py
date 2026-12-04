@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_release_version_consistency():
     import tomllib
-    assert __version__ == '1.6.1'
+    assert __version__ == '1.6.2'
     assert tomllib.loads((ROOT/'pyproject.toml').read_text())['project']['version'] == __version__
     assert f'APP_VERSION={__version__}' in (ROOT/'start_packet_csv_exporter.bat').read_text()
     assert update_check.is_newer_version('v1.6.1', '1.6.1-RC36')

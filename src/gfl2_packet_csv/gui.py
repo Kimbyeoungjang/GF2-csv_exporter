@@ -37,7 +37,7 @@ from .helper_process import HelperProcess, exit_status
 from .session_lock import SessionLock, SessionBusy, gui_lock, capture_lock
 from .ipc import ipc_root
 from .capture import passive_capture_preflight
-from .ipc import cleanup_stale_ipc, control_path_for, event_path_for, read_events, write_control
+from .ipc import cleanup_stale_ipc, control_path_for, event_path_for, read_events, write_control, prepare_event, ipc_error_label
 from .reference_sync import refresh as refresh_reference
 from .local_reference_settings import KEY as LOCAL_REF_KEY, LocalReferenceSettings
 from .update_check import configured_repository, fetch_latest_release, is_newer_version
@@ -113,6 +113,7 @@ class PacketExporterWindow(QMainWindow):
         self._cancel_requested = False
         self._startup_timeout_reported = False
         self._exit_read_errors = 0
+        self._last_ipc_read_error = None
         self._helper_exited = False
         self._update_check_started = False
         self._manual_update_check = False
@@ -513,7 +514,7 @@ class PacketExporterWindow(QMainWindow):
                 raise
             self._discard_unstarted_capture()
             self.status_label.setText("캡처 준비 실패 · 저장 폴더 및 권한을 확인하세요.")
-            self.activity_log.append(f"[오류] 캡처 준비 실패: {type(exc).__name__}")
+            self.activity_log.append(ipc_error_label(exc, "prepare"))
 
     def _discard_unstarted_capture(self) -> None:
         # Only called when no helper was started. Do not touch backup files.
@@ -533,8 +534,9 @@ class PacketExporterWindow(QMainWindow):
         bundle_dir.mkdir(parents=True, exist_ok=True)
 
         token = uuid.uuid4().hex
-        self._event_path = event_path_for(token)
-        self._control_path = control_path_for(token)
+        event_path = event_path_for(token)
+        control_path = control_path_for(token)
+        self._event_path = self._control_path = None
         self._event_offset = 0
         self._terminal_status = None
         self._backup_saved = False
@@ -545,17 +547,19 @@ class PacketExporterWindow(QMainWindow):
         self._cancel_requested = False
         self._startup_timeout_reported = False
         self._exit_read_errors = 0
+        self._last_ipc_read_error = None
         self._helper_exited = False
         self._completion_ack_sent = False
         self._missing_account_packet_types: tuple[int, ...] = ()
         self._session_log_saved = False
         self._last_connection_state = None
         self.activity_log.clear()
-        for path in (self._event_path, self._control_path):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+        # The ordinary GUI creates the event file before elevation; the helper
+        # appends to that file instead of assigning an elevated default ACL.
+        prepare_event(event_path)
+        self._event_path = event_path
+        prepare_event(control_path)
+        self._control_path = control_path
 
         self.activity_log.append(f"[시작] CSV Exporter v{__version__} · 데이터 백업 시작")
         label = {"updated": "갱신 완료", "current": "최신", "local": "로컬", "cached": "캐시",
@@ -573,7 +577,7 @@ class PacketExporterWindow(QMainWindow):
             launched = self._launch_capture_helper(process, output, bundle_dir)
         except Exception as exc:
             self.status_label.setText("캡처 도구 시작 실패")
-            self.activity_log.append(f"[오류] {type(exc).__name__}")
+            self.activity_log.append(ipc_error_label(exc, "launch"))
             if self._helper_process is None:
                 self._discard_unstarted_capture()
             QMessageBox.critical(self, "캡처 시작 실패", f"캡처 도구 실행 실패 ({type(exc).__name__})")
@@ -604,7 +608,7 @@ class PacketExporterWindow(QMainWindow):
         except OSError as exc:
             self.stop_button.setEnabled(True)
             self.status_label.setText("중지 요청 실패 · 다시 시도하세요.")
-            self.activity_log.append(f"[IPC 오류] {type(exc).__name__}")
+            self.activity_log.append(ipc_error_label(exc, "write"))
 
     def _diagnose_environment(self) -> None:
         process = _TARGET_PROCESS
@@ -643,21 +647,27 @@ class PacketExporterWindow(QMainWindow):
                         self._wait_error_reported = True
                         self.activity_log.append('[IPC 오류] 캡처 도구 종료 확인 실패')
             self._helper_exited = exited
-            if path.exists():
-                try:
-                    self._event_offset, events = read_events(path, self._event_offset)
-                except (OSError, UnicodeError) as exc:
-                    self.activity_log.append(f"[IPC 오류] {type(exc).__name__}")
-                    if not exited:
-                        return
+            events = []
+            read_failed = False
+            try:
+                self._event_offset, events = read_events(path, self._event_offset)
+                self._last_ipc_read_error = None
+                self._exit_read_errors = 0
+            except FileNotFoundError:
+                if not exited and time.monotonic() - self._helper_started_at > 12.0:
+                    self.status_label.setText('캡처 도구 응답 대기 중…')
+            except (OSError, UnicodeError) as exc:
+                read_failed = True
+                label = ipc_error_label(exc, "read")
+                if label != self._last_ipc_read_error:
+                    self.activity_log.append(label)
+                    self._last_ipc_read_error = label
+                if not exited:
+                    self.status_label.setText('IPC 읽기 실패 · 권한 또는 파일 잠금 확인')
+                else:
                     self._exit_read_errors += 1
-                    if self._exit_read_errors < 3:
-                        return
-                    events = []  # dead writer, no indefinite lock on unreadable IPC
-                for event in events:
-                    self._handle_helper_event(event)
-            elif not exited and time.monotonic() - self._helper_started_at > 12.0:
-                self.status_label.setText('캡처 도구 응답 대기 중…')
+            for event in events:
+                self._handle_helper_event(event)
             if (not exited and not self._capture_ready and not self._backup_saved
                     and self._terminal_status is None and not self._cancel_requested
                     and not self._startup_timeout_reported
@@ -666,6 +676,8 @@ class PacketExporterWindow(QMainWindow):
                 self.activity_log.append('[캡처] 시작 응답 제한시간 초과')
                 self._cancel_capture()
             if exited:
+                if read_failed and self._exit_read_errors < 3:
+                    return
                 status = exit_status(self._terminal_status, self._backup_saved)
                 if self._terminal_status is None:
                     self.activity_log.append('[오류] ' + status)
@@ -817,7 +829,7 @@ class PacketExporterWindow(QMainWindow):
                     write_control(self._control_path, "terminate")
                     self._termination_requested = True
                 except OSError as exc:
-                    self.activity_log.append(f"[IPC 오류] {type(exc).__name__}")
+                    self.activity_log.append(ipc_error_label(exc, "write"))
                     self.status_label.setText("CSV 저장 완료 · 게임 종료 요청 실패")
                     QMessageBox.warning(self, "종료 요청 실패", "백업은 저장됐습니다. 게임을 직접 종료하세요.")
             return
@@ -999,8 +1011,9 @@ def main(argv: list[str] | None = None) -> int:
     except SessionBusy:
         QMessageBox.warning(None, "Exporter", "이미 Exporter가 실행 중입니다.")
         return 1
-    except OSError:
-        QMessageBox.warning(None, "Exporter", "실행 상태를 확인할 수 없습니다.")
+    except OSError as exc:
+        QMessageBox.warning(None, "Exporter", "IPC 폴더 또는 실행 잠금에 접근할 수 없습니다.\n"
+                            + ipc_error_label(exc, "prepare") + "\n모든 Exporter를 종료한 후 IPC 임시 폴더 권한을 확인하세요.")
         return 1
 
 

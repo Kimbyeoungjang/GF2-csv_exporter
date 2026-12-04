@@ -66,6 +66,7 @@ def test_frozen_helper_rejects_output_before_dispatch(layout, tmp_path, monkeypa
     monkeypatch.setattr(helper.sys, 'frozen', True, raising=False)
     monkeypatch.setattr(helper.sys, 'executable', str(exe))
     event = ipc.event_path_for('a'*32)
+    ipc.prepare_event(event)
     control = ipc.control_path_for('a'*32)
     lease = ipc.ipc_root() / ('b'*32 + '.owner.lock'); lease.touch()
     run = Mock(); monkeypatch.setattr(helper, 'run_helper', run)

@@ -118,3 +118,57 @@ def test_replaced_identity_never_yields_descriptor(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         with ipc.open_ipc_fd(p, os.O_WRONLY | os.O_APPEND): pytest.fail('identity mismatch')
     assert p.read_bytes() == b'new'
+
+
+def test_control_reader_delete_sharing_only(tmp_path, monkeypatch):
+    kernel, _ = fake_kernel(monkeypatch)
+    p = tmp_path / 'x.control'
+    ipc._open_windows_fd(p, os.O_RDONLY, share_delete=True)
+    kernel.CreateFileW.assert_called_once_with(str(p), 0x80000000, 7, None, 3, 0x00200080, None)
+    lock = tmp_path / 'gui.lock'; lock.touch()
+    with pytest.raises(ValueError):
+        with ipc.open_ipc_fd(lock, os.O_RDONLY, share_delete=True): pass
+
+
+def test_control_replace_retries_only_transient_windows_errors(tmp_path, monkeypatch):
+    path = tmp_path / 'x.control'
+    ipc.write_control(path, 'cancel')
+    real = os.replace
+    calls = []
+    def replace(src, dst):
+        calls.append(dst)
+        if len(calls) < 3:
+            exc = PermissionError('private path'); exc.winerror = 32
+            raise exc
+        real(src, dst)
+    monkeypatch.setattr(os, 'replace', replace)
+    monkeypatch.setattr(ipc.time, 'sleep', lambda _: None)
+    ipc.write_control(path, 'terminate')
+    assert len(calls) == 3 and ipc.read_control(path) == 'terminate'
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_gui_event_created_exclusively_and_reused(tmp_path):
+    path = tmp_path / 'x.events.jsonl'
+    ipc.prepare_event(path)
+    before = path.stat()
+    ipc.IpcEventWriter(path, create=False).emit('helper_started')
+    assert os.path.samestat(before, path.stat())
+    with pytest.raises(FileExistsError): ipc.prepare_event(path)
+    assert ipc.read_events(path, 0)[1] == [{'type': 'helper_started'}]
+
+
+def test_safe_ipc_codes_no_private_paths():
+    from gfl2_packet_csv.activity_log import safe_activity_text
+    exc = PermissionError(13, 'PRIVATE', r'C:\Users\PRIVATE'); exc.winerror = 32
+    label = ipc.ipc_error_label(exc, 'read')
+    assert label == '[IPC 오류] read: PermissionError winerror=32 errno=13'
+    assert safe_activity_text(label) == label + '\n'
+    assert 'PRIVATE' not in safe_activity_text(label + ' PRIVATE')
+
+
+def test_helper_cannot_recreate_missing_gui_event(tmp_path):
+    path = tmp_path / 'x.events.jsonl'
+    with pytest.raises(FileNotFoundError):
+        ipc.IpcEventWriter(path, create=False).emit('start')
+    assert not path.exists()

@@ -95,12 +95,12 @@ def run_helper(process_name: str, output_dir: Path, bundle_dir: Path, event_path
             return _run_helper_locked(process_name, output_dir, bundle_dir, event_path, control_path,
                                       save_debug=save_debug, owner_lease=owner_lease)
     except SessionBusy:
-        IpcEventWriter(event_path).emit("error", message="다른 캡처가 실행 중입니다.")
+        IpcEventWriter(event_path, create=False).emit("error", message="다른 캡처가 실행 중입니다.")
         return 10
 
 
 def _run_helper_locked(process_name: str, output_dir: Path, bundle_dir: Path, event_path: Path, control_path: Path, *, save_debug: bool, owner_lease: Path | None) -> int:
-    writer = IpcEventWriter(event_path)
+    writer = IpcEventWriter(event_path, create=False)
     writer.emit("helper_started", admin=is_windows_admin())
 
     if os.name != "nt":
@@ -400,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             validate_frozen_output(Path(sys.executable), Path(args.output), Path(args.bundle_dir))
         except OSError:
-            IpcEventWriter(Path(args.event_file)).emit("error", message="저장 폴더 검증 실패 · 설치 위치를 확인하세요.")
+            IpcEventWriter(Path(args.event_file), create=False).emit("error", message="저장 폴더 검증 실패 · 설치 위치를 확인하세요.")
             return 13
     if args.reference_index is not None or args.reference_sha256 is not None:
         from .reference_data import baseline, load_index, select_process_snapshot
@@ -410,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("reference selection changed")
             select_process_snapshot(snapshot)
         except (OSError, ValueError):
-            IpcEventWriter(Path(args.event_file)).emit("error", message="참조 데이터 검증 실패 · 캡처 시작을 다시 시도하세요.")
+            IpcEventWriter(Path(args.event_file), create=False).emit("error", message="참조 데이터 검증 실패 · 캡처 시작을 다시 시도하세요.")
             return 11
     return run_helper(
         str(args.process or "GF2_Exilium"),
