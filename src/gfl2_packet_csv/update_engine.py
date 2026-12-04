@@ -1,12 +1,14 @@
 """Optional, user-approved GitHub Release updater for the frozen Windows Exporter.
 
-Only the GUI/runtime files in the official release are replaced. Existing CSV,
+Only the GUI/runtime and fixed release documentation files are replaced. Existing CSV,
 packet backup, settings and logs are never touched. Downloads are staged and
 checked before the running executable is asked to exit.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -19,9 +21,10 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from .atomic_output import write_verified_zip
+from .update_check import _version_key
 
 REPOSITORY = "Kimbyeoungjang/GF2-csv_exporter"
 RELEASE_PREFIX = f"https://github.com/{REPOSITORY}/releases/download/"
@@ -31,6 +34,23 @@ MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 900 * 1024 * 1024
 MAX_MEMBERS = 25_000
 RECOVERY_NAME = "gfl2_update_recovery.zip"
+RELEASE_DOCS = ("BUILD_INFO.json", "LICENSE.txt", "README.md", "RELEASE_NOTES.md")
+NOTICE_DIR = "THIRD_PARTY"
+
+
+def _notice_leaf(name: str) -> bool:
+    # Notice directory is reserved for distribution-provided text only.
+    leaf = PurePosixPath(name).name.lower()
+    return (PurePosixPath(leaf).suffix in {"", ".txt", ".md", ".rst", ".html", ".htm"}
+            and not any(part.lower().startswith(("gfl2_", "gfl2-", "research_capture", ".env"))
+                        or part.lower() in {"logs", "__pycache__", ".git"}
+                        for part in PurePosixPath(name).parts[1:]))
+
+
+def _complete_release_docs(names) -> bool:
+    names = set(names)
+    return set(RELEASE_DOCS) <= names and any(n.startswith(NOTICE_DIR + "/") for n in names)
+
 
 
 @dataclass(frozen=True)
@@ -38,16 +58,26 @@ class StagedUpdate:
     work_dir: Path
     stage_dir: Path
     recovery_path: Path | None = None
+    payload_inventory: tuple[tuple[str, int, str], ...] = ()
 
 
-def _asset_url_valid(url: str) -> bool:
-    """Initial asset URL must point at this project's GitHub release page."""
-    p = urlsplit(url)
-    return (p.scheme == "https" and p.netloc.lower() == "github.com" and
-            url.startswith(RELEASE_PREFIX) and
-            re.fullmatch(r"GFL2-Packet-CSV-Exporter-v[0-9][A-Za-z0-9.\-]*-win64\.zip",
-                         unquote(p.path.rsplit("/", 1)[-1])) is not None and
-            not p.query and not p.fragment)
+def automatic_update_available(release) -> bool:
+    """Only a size- and SHA-256-bound official release is auto-installable."""
+    version = getattr(release, "version", None)
+    tag = getattr(release, "tag_name", None)
+    url = getattr(release, "asset_url", None)
+    size = getattr(release, "asset_size", None)
+    digest = getattr(release, "asset_digest", None)
+    if not isinstance(version, str) or not isinstance(tag, str):
+        return False
+    # Require exact, canonical version spelling, not merely equivalent keys.
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-RC[1-9][0-9]*)?", version):
+        return False
+    if tag not in {version, "v" + version, "V" + version} or _version_key(tag) is None:
+        return False
+    expected = RELEASE_PREFIX + tag + "/GFL2-Packet-CSV-Exporter-v" + version + "-win64.zip"
+    return (url == expected and type(size) is int and 0 < size <= MAX_DOWNLOAD_BYTES
+            and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) is not None)
 
 
 def _flat_name(name: str) -> str | None:
@@ -67,13 +97,16 @@ def _flat_name(name: str) -> str | None:
     if not parts:
         return None
     flat = "/".join(parts)
-    if flat in {EXECUTABLE, HELPER, "_internal"} or flat.startswith("_internal/"):
+    if (flat in {EXECUTABLE, HELPER, "_internal", NOTICE_DIR, *RELEASE_DOCS}
+            or flat.startswith(("_internal/", NOTICE_DIR + "/"))):
         return flat
     return None
 
 
-def _safe_extract(archive_path: Path, output: Path, *, progress: Callable[[int], None]) -> None:
+def _safe_extract(archive_path: Path, output: Path, *, progress: Callable[[int], None],
+                  require_release_docs: bool = False, expected_version: str | None = None) -> tuple[tuple[str, int, str], ...]:
     extracted = 0
+    inventory = []
     with zipfile.ZipFile(archive_path) as archive:
         infos = archive.infolist()
         if len(infos) > MAX_MEMBERS:
@@ -93,7 +126,9 @@ def _safe_extract(archive_path: Path, output: Path, *, progress: Callable[[int],
             if not flat:
                 continue
             directory = info.is_dir()
-            if (flat == "_internal" and not directory) or (flat in {EXECUTABLE, HELPER} and directory):
+            if ((flat in {"_internal", NOTICE_DIR} and not directory)
+                    or (flat in {EXECUTABLE, HELPER, *RELEASE_DOCS} and directory)
+                    or (flat.startswith(NOTICE_DIR + "/") and not directory and not _notice_leaf(flat))):
                 raise ValueError("업데이트 ZIP에 파일과 폴더 경로 충돌이 있습니다.")
             parts = flat.split("/")
             for i in range(1, len(parts) + 1):
@@ -113,17 +148,53 @@ def _safe_extract(archive_path: Path, output: Path, *, progress: Callable[[int],
             raise ValueError("업데이트 패키지에 필수 실행 파일이 없습니다.")
         if not any(name.startswith("_internal/") and info.file_size > 0 for name, info in selected.items()):
             raise ValueError("업데이트 패키지에 _internal 런타임 파일이 없습니다.")
+        has_docs = any(n in RELEASE_DOCS or n == NOTICE_DIR or n.startswith(NOTICE_DIR + "/")
+                       for n, _ in nodes.values())
+        if require_release_docs or has_docs:
+            if (not _complete_release_docs(selected)
+                    or any(not selected[n].file_size for n in RELEASE_DOCS)
+                    or any(not info.file_size for n, info in selected.items()
+                           if n.startswith(NOTICE_DIR + "/"))):
+                raise ValueError("업데이트 패키지에 배포 정보 또는 라이선스 파일이 누락되었습니다.")
         total = max(1, sum(info.file_size for info, _ in files))
         for info, flat in files:
             dest = output.joinpath(*PurePosixPath(flat).parts)
             dest.parent.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256()
             with archive.open(info) as source, dest.open("xb") as target:
                 while chunk := source.read(1024 * 1024):
                     target.write(chunk)
+                    digest.update(chunk)
                     extracted += len(chunk)
                     if extracted > MAX_EXTRACTED_BYTES:
                         raise ValueError("업데이트 ZIP 크기가 제한을 초과했습니다.")
                     progress(min(99, 90 + int(9 * extracted / total)))
+            inventory.append((flat, info.file_size, digest.hexdigest()))
+    if require_release_docs or has_docs:
+        _verify_release_record(output, inventory, expected_version=expected_version)
+    return tuple(sorted(inventory))
+
+
+def _verify_release_record(output: Path, inventory, *, expected_version=None):
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError("배포 정보에 중복 키가 있습니다.")
+            out[key] = value
+        return out
+
+    path = output / "BUILD_INFO.json"
+    if path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("배포 정보 크기가 제한을 초과했습니다.")
+    record = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    expected = {n: {"size": size, "sha256": digest} for n, size, digest in inventory
+                if n in (EXECUTABLE, HELPER) or n.startswith("_internal/")}
+    if (not isinstance(record, dict) or type(record.get("schema")) is not int or record["schema"] != 1
+            or not isinstance(record.get("version"), str)
+            or (expected_version is not None and record["version"] != expected_version)
+            or record.get("runtime") != expected):
+        raise ValueError("배포 정보와 업데이트 런타임이 일치하지 않습니다.")
 
 
 def _same_volume_work_dir(app_dir: Path) -> Path:
@@ -145,15 +216,11 @@ def _same_volume_work_dir(app_dir: Path) -> Path:
 
 def download_and_stage(release, app_dir: Path, *, progress: Callable[[int], None]) -> StagedUpdate:
     """Build a validated staging folder. On ANY error, leave the app unchanged."""
-    url = str(getattr(release, "asset_url", ""))
-    if not _asset_url_valid(url):
-        raise ValueError("공식 Windows 릴리스 파일 주소를 확인할 수 없습니다.")
-    digest = str(getattr(release, "asset_digest", "") or "")
-    if digest and not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
-        raise ValueError("공식 릴리스의 체크섬 형식이 잘못되었습니다.")
-    advertised = int(getattr(release, "asset_size", 0) or 0)
-    if not 0 <= advertised <= MAX_DOWNLOAD_BYTES:
-        raise ValueError("업데이트 다운로드 크기가 너무 큽니다.")
+    if not automatic_update_available(release):
+        raise ValueError("공식 릴리스 버전, 파일 크기 또는 SHA-256을 확인할 수 없습니다. 릴리스 페이지에서 수동 설치하세요.")
+    url = release.asset_url
+    digest = release.asset_digest
+    advertised = release.asset_size
     working = _same_volume_work_dir(app_dir)
     try:
         archive_file = working / "release.zip"
@@ -162,6 +229,8 @@ def download_and_stage(release, app_dir: Path, *, progress: Callable[[int], None
         sha = hashlib.sha256()
         count = 0
         with urllib.request.urlopen(req, timeout=30) as response, archive_file.open("wb") as out:
+            if urlsplit(response.geturl()).scheme != "https":
+                raise ValueError("안전하지 않은 다운로드 리디렉션입니다.")
             response_size = int(response.headers.get("Content-Length") or 0)
             if not 0 <= response_size <= MAX_DOWNLOAD_BYTES:
                 raise ValueError("업데이트 다운로드 크기가 제한을 초과합니다.")
@@ -176,14 +245,14 @@ def download_and_stage(release, app_dir: Path, *, progress: Callable[[int], None
                     progress(min(90, int(count * 90 / total)))
         if (advertised and count != advertised) or (response_size and count != response_size):
             raise ValueError("다운로드 파일 크기가 릴리스 정보와 다릅니다.")
-        if digest and sha.hexdigest().lower() != digest.split(":", 1)[1].lower():
+        if sha.hexdigest().lower() != digest.split(":", 1)[1].lower():
             raise ValueError("다운로드 체크섬이 일치하지 않습니다.")
         stage = working / "payload"
         stage.mkdir()
-        _safe_extract(archive_file, stage, progress=progress)
+        inventory = _safe_extract(archive_file, stage, progress=progress, require_release_docs=True, expected_version=release.version)
         archive_file.unlink(missing_ok=True)
         progress(100)
-        return StagedUpdate(work_dir=working, stage_dir=stage)
+        return StagedUpdate(work_dir=working, stage_dir=stage, payload_inventory=inventory)
     except Exception:
         shutil.rmtree(working, ignore_errors=True)
         raise
@@ -199,7 +268,7 @@ def _plain_stat(path: Path):
 def prepare_recovery(staged: StagedUpdate, app_dir: Path) -> StagedUpdate:
     """Keep a verified, independent previous-runtime ZIP before installer launch.
 
-    Only the fixed runtime allowlist is included. No account CSV/settings/logs.
+    Only the fixed runtime and reserved release documentation are included. No account CSV/settings/logs.
     The archive remains after successful install and is replaced atomically on
     the next update attempt. It is a manual recovery asset, not auto-rollback.
     """
@@ -214,6 +283,11 @@ def prepare_recovery(staged: StagedUpdate, app_dir: Path) -> StagedUpdate:
         name = path.relative_to(root).as_posix()
         if not stat.S_ISREG(info.st_mode) or _flat_name(name) != name or name.casefold() in aliases:
             raise ValueError("복구 백업 파일 경로가 올바르지 않습니다.")
+        if name.startswith(NOTICE_DIR + "/") and not _notice_leaf(name):
+            raise ValueError("라이선스 폴더에 배포 고지가 아닌 파일이 있습니다.")
+        if name in RELEASE_DOCS or name.startswith(NOTICE_DIR + "/"):
+            if info.st_nlink != 1:
+                raise ValueError("배포 정보에 다중 하드 링크가 있습니다.")
         aliases.add(name.casefold())
         total += info.st_size
         if len(expected) >= MAX_MEMBERS or total > MAX_EXTRACTED_BYTES:
@@ -244,9 +318,39 @@ def prepare_recovery(staged: StagedUpdate, app_dir: Path) -> StagedUpdate:
                 add(path)
     if len(expected) <= 2:
         raise ValueError("기존 런타임 파일이 없습니다.")
+    # A previous manually installed release may lack some or all documents.
+    # Back up exactly those that exist, including the old notice directory.
+    for name in RELEASE_DOCS:
+        path = root / name
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        add(path)
+    notices = root / NOTICE_DIR
+    try:
+        notice_info = _plain_stat(notices)
+    except FileNotFoundError:
+        notice_info = None
+    if notice_info is not None:
+        if not stat.S_ISDIR(notice_info.st_mode):
+            raise ValueError("라이선스 폴더 경로가 올바르지 않습니다.")
+        pending = [notices]
+        while pending:
+            for path in sorted(pending.pop().iterdir()):
+                info = _plain_stat(path)
+                name = path.relative_to(root).as_posix()
+                if stat.S_ISDIR(info.st_mode):
+                    if (_flat_name(name + "/placeholder") != name + "/placeholder"
+                            or not _notice_leaf(name + "/placeholder") or name.casefold() in aliases):
+                        raise ValueError("라이선스 폴더 경로가 올바르지 않습니다.")
+                    aliases.add(name.casefold())
+                    pending.append(path)
+                else:
+                    add(path)
     recovery = root / RECOVERY_NAME
     write_verified_zip(recovery, root, expected)
-    return StagedUpdate(staged.work_dir, staged.stage_dir, recovery)
+    return StagedUpdate(staged.work_dir, staged.stage_dir, recovery, staged.payload_inventory)
 
 
 _UPDATER_PS = r'''param(
@@ -257,7 +361,7 @@ _UPDATER_PS = r'''param(
 $ErrorActionPreference = 'Stop'
 $stage = Join-Path $WorkDir 'payload'
 $backup = Join-Path $WorkDir 'backup'
-$items = @('GFL2-Packet-CSV-Exporter.exe','windows-packet-capture.exe','_internal')
+$items = @('GFL2-Packet-CSV-Exporter.exe','windows-packet-capture.exe','_internal','BUILD_INFO.json','LICENSE.txt','README.md','RELEASE_NOTES.md','THIRD_PARTY')
 $form = $null
 try {
     Add-Type -AssemblyName System.Windows.Forms
@@ -293,6 +397,7 @@ function Set-InstallStatus([string]$message, [int]$percent) {
 New-Item -Path $backup -ItemType Directory -Force | Out-Null
 $moved = @()
 $installed = @()
+$newProcess = $null
 try {
     try { Wait-Process -Id $AppPid -Timeout 120 -ErrorAction Stop } catch {
         if (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) {
@@ -313,11 +418,32 @@ try {
         $installed += $name
     }
     Set-InstallStatus '새 버전 시작 중…' 90
-    Start-Process -FilePath (Join-Path $AppDir 'GFL2-Packet-CSV-Exporter.exe') -WorkingDirectory $AppDir
+    $newProcess = Start-Process -FilePath (Join-Path $AppDir 'GFL2-Packet-CSV-Exporter.exe') -WorkingDirectory $AppDir -PassThru
+    # Observe early crashes without treating an intentional clean exit as failure.
+    # This is a bounded process check, not a GUI readiness handshake.
+    Set-InstallStatus '새 버전 실행 확인 중…' 95
+    $startupWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($startupWatch.ElapsedMilliseconds -lt 10000) {
+        if ($newProcess.WaitForExit(100)) { break }
+        if ($null -ne $form) { [System.Windows.Forms.Application]::DoEvents() }
+    }
+    if ($newProcess.HasExited -and $newProcess.ExitCode -ne 0) {
+        throw "New process exited during startup: $($newProcess.ExitCode)"
+    }
     Set-InstallStatus '업데이트 완료' 100
     if ($null -ne $form) { $form.Close() }
 } catch {
     $reason = $_.Exception.Message
+    # If monitoring itself fails, never remove binaries of a possibly live process.
+    if ($null -ne $newProcess) {
+        $canRestore = $false
+        try { $canRestore = $newProcess.HasExited } catch { }
+        if (-not $canRestore) {
+            if ($null -ne $form) { $form.Close() }
+            Set-Content -LiteralPath (Join-Path $WorkDir 'update_error.txt') -Value @($reason, 'New process may still be running; backup retained for manual recovery.') -Encoding UTF8
+            exit 1
+        }
+    }
     $rollbackErrors = @()
     foreach ($name in $installed) {
         $dest = Join-Path $AppDir $name
@@ -345,9 +471,72 @@ try {
     }
     exit 1
 }
-# Remove staging and previous binaries after a successful new process launch.
+# Remove staging and previous binaries only after the startup observation succeeds.
 Remove-Item -LiteralPath $WorkDir -Force -Recurse -ErrorAction SilentlyContinue
 '''
+
+
+def _verify_staged_payload(staged: StagedUpdate) -> None:
+    """Check the exact bytes extracted from the verified archive before launch."""
+    if not staged.payload_inventory or staged.stage_dir != staged.work_dir / "payload":
+        raise ValueError("업데이트 파일 검증 정보가 없습니다.")
+    for directory in (staged.work_dir, staged.stage_dir):
+        if not stat.S_ISDIR(_plain_stat(directory).st_mode):
+            raise ValueError("업데이트 작업 폴더가 올바르지 않습니다.")
+    expected = {name: (size, digest) for name, size, digest in staged.payload_inventory}
+    if len(expected) != len(staged.payload_inventory):
+        raise ValueError("업데이트 파일 검증 정보가 중복됩니다.")
+    directories = {parent.as_posix() for name in expected for parent in PurePosixPath(name).parents
+                   if parent != PurePosixPath(".")}
+    seen = set()
+    pending = [staged.stage_dir]
+    while pending:
+        for path in pending.pop().iterdir():
+            info = _plain_stat(path)
+            name = path.relative_to(staged.stage_dir).as_posix()
+            if stat.S_ISDIR(info.st_mode) and name in directories:
+                pending.append(path)
+                continue
+            if not stat.S_ISREG(info.st_mode) or name not in expected or name in seen:
+                raise ValueError("업데이트 작업 파일 목록이 변경되었습니다.")
+            size, digest = expected[name]
+            if info.st_size != size:
+                raise ValueError("업데이트 작업 파일 크기가 변경되었습니다.")
+            with path.open("rb") as handle:
+                actual = hashlib.file_digest(handle, "sha256").hexdigest()
+            if actual != digest:
+                raise ValueError("업데이트 작업 파일 체크섬이 변경되었습니다.")
+            seen.add(name)
+    if seen != set(expected):
+        raise ValueError("업데이트 작업 파일이 누락되었습니다.")
+
+
+def _system_powershell() -> Path:
+    # Do not trust PATH, the current directory, or SystemRoot from the environment.
+    kernel = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x800)
+    get_dir = kernel.GetSystemDirectoryW
+    get_dir.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
+    get_dir.restype = ctypes.c_uint
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = get_dir(buffer, len(buffer))
+    if not 0 < length < len(buffer):
+        raise OSError("Windows 시스템 폴더를 확인할 수 없습니다.")
+    directory = Path(buffer.value)
+    executable = directory / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if not directory.is_absolute() or not executable.is_file():
+        raise OSError("Windows PowerShell을 확인할 수 없습니다.")
+    return executable
+
+
+def _installer_environment(powershell: Path) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() not in {"PATH", "PSMODULEPATH", "PYINSTALLER_RESET_ENVIRONMENT"}
+           and not key.upper().startswith("_PYI_")}
+    system_dir = powershell.parents[2]
+    env["PATH"] = os.pathsep.join(map(str, (system_dir, system_dir.parent, powershell.parent)))
+    env["PSModulePath"] = str(powershell.parent / "Modules")
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 
 def launch_staged_update(staged: StagedUpdate, app_dir: Path, *, process_id: int | None = None) -> None:
@@ -356,15 +545,21 @@ def launch_staged_update(staged: StagedUpdate, app_dir: Path, *, process_id: int
         raise RuntimeError("자동 교체는 Windows 배포용 EXE에서만 지원합니다.")
     if staged.recovery_path != app_dir.resolve() / RECOVERY_NAME or not staged.recovery_path.is_file():
         raise RuntimeError("설치 전 복구 ZIP이 준비되지 않았습니다.")
+    _verify_staged_payload(staged)
+    if not _complete_release_docs(name for name, _, _ in staged.payload_inventory):
+        raise ValueError("설치 전 배포 정보 또는 라이선스 파일이 누락되었습니다.")
+    powershell = _system_powershell()
     stage_root = staged.work_dir.resolve()
     script = stage_root / "apply_update.ps1"
-    script.write_text(_UPDATER_PS, encoding="utf-8-sig")
+    with script.open("x", encoding="utf-8-sig") as handle:
+        handle.write(_UPDATER_PS)
     subprocess.Popen(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+        [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive",
          "-ExecutionPolicy", "Bypass", "-File", str(script),
          "-AppDir", str(app_dir.resolve()), "-WorkDir", str(stage_root),
          "-AppPid", str(process_id or os.getpid())],
-        cwd=str(app_dir),
+        cwd=str(powershell.parents[2]),
+        env=_installer_environment(powershell),
         creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
                        getattr(subprocess, "DETACHED_PROCESS", 0)),
         close_fds=True,

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import ctypes
+import stat
 from ctypes import wintypes
 from pathlib import Path
+
+from .ipc import check_directory_chain
 
 
 class _ShellExecuteInfo(ctypes.Structure):
@@ -28,8 +31,16 @@ class HelperProcess:
 
     @classmethod
     def launch(cls, executable: Path, params: str):
-        shell = ctypes.WinDLL('shell32', use_last_error=True)
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        executable = Path(executable)
+        if not executable.is_absolute() or executable.name.casefold() != 'windows-packet-capture.exe':
+            raise OSError('invalid helper executable path')
+        check_directory_chain(executable.parent)
+        info_stat = executable.lstat()
+        if (not stat.S_ISREG(info_stat.st_mode) or info_stat.st_nlink != 1 or
+                getattr(info_stat, 'st_file_attributes', 0) & 0x400):
+            raise OSError('unsafe helper executable path')
+        shell = ctypes.WinDLL('shell32.dll', use_last_error=True, winmode=0x800)
+        kernel = ctypes.WinDLL('kernel32.dll', use_last_error=True, winmode=0x800)
         shell.ShellExecuteExW.argtypes = [ctypes.POINTER(_ShellExecuteInfo)]
         shell.ShellExecuteExW.restype = wintypes.BOOL
         kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]

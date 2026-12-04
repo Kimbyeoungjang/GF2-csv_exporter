@@ -2,7 +2,7 @@
 from collections import Counter
 from fractions import Fraction as F
 from pathlib import Path
-from .reference_data import files
+from .reference_data import files, current
 import csv, json, hashlib, io
 from .panel_ledger import index
 from .bundle_import import bound_archive_digest
@@ -192,12 +192,16 @@ def affinity_gate_projection(level, xp, reference_status, flag_candidate=None):
     boundary is not classified as negative; a positive flag below the gate is
     a contradiction, not something to overwrite. Requires a consistent XP.
     """
-    from .doll_growth_catalog import affinity_thresholds
+    from .doll_growth_catalog import affinity_thresholds, affinity_panel_level
     bounds=affinity_thresholds()
     gate=bounds.get(5,(None,None))[1]
     out={'status':'unresolved','gate_xp_candidate':gate,'eligible_candidate':None,
          'vowed_candidate':None,'basis':'affinity_state_unavailable'}
     if gate is None or level not in bounds:return out
+    if affinity_panel_level(level,xp,reference_status) is None:
+        if reference_status=='threshold_mismatch' or reference_status=='threshold_consistent':
+            out.update(status='conflict',basis='affinity_threshold_conflict')
+        return out
     if level>5:
         if flag_candidate is False:
             out.update(status='conflict',basis='affinity_flag_conflict')
@@ -221,6 +225,25 @@ def basic_food_metric_stage(state,name):
     if state is None or state.get('status')!='partial_byte_layout_candidate' or state.get('unmapped_nonzero') is not False:
         return None
     return state.get(name+'_stage')
+
+def basic_food_evidence(food, state, name, model_id, value):
+    """Screen and controlled backup evidence for the observed first-stage state.
+
+    This labels the flat candidate, not a measured final panel total. Never
+    upgrade other dolls, tiers, unobserved fields or changed reference packs.
+    """
+    observed = {'defense': (1, 5, 5), 'hp': (2, 3, 10)}.get(name)
+    if (model_id != 1066 or observed is None
+            or current().sha256 not in _CORROBORATED_REFERENCE_HASHES
+            or basic_food_metric_stage(state, name) != 1
+            or state.get(name + '_xp') != 12):
+        return None
+    group, field, expected = observed
+    tier = group_catalog(food)[1, group][1]
+    if tier[0] != 10 or tier[2] != {field: expected} or value != expected:
+        return None
+    return 'screen_corroborated_first_stage_candidate'
+
 
 def emblem_total(rows, links, *, inventory_complete):
     """Only a complete inventory with quantities 0/1 is covered by evidence."""
@@ -246,7 +269,45 @@ def management_for_model(model,stage,roles,control):
     return control[stage][1][roles[model][1]]
 
 
-def cooperation(rows, refs):
+# Controlled 1 -> 2 (light protocol III), 1 -> 3 (hyperdimensional sight III)
+# and a separate level-1 screen (long-range contact IV) support these exact
+# model candidates, not a default for all special chips.
+_CORROBORATED_FIRST_STAGES = {
+    2211401: ('controlled_transition_first_stage_candidate',
+              (217, 70001040, (25, 25, 25, 0), ((301, 75),)),
+              (218, 70001041, (26, 26, 26, 0), ((301, 80),))),
+    2211404: ('controlled_transition_first_stage_candidate',
+              (289, 70001040, (25, 25, 25, 0), ((301, 75),)),
+              (291, 70001042, (27, 27, 27, 0), ((301, 85),)), 3),
+    2211506: ('screen_matched_first_stage_candidate',
+              (343, 70001050, (25, 25, 25, 0), ((301, 150),)),
+              (344, 70001051, (27, 27, 27, 0), ((301, 160),))),
+}
+_CORROBORATED_REFERENCE_HASHES = frozenset({
+    '77640aa4110039ad561ee6a2cafd53ee9eb6acc1aa17bbcea8a65ad560a7f40f',
+    '9ade73e743e74185d8de9fa71124e2a30235b18060c4dde0d309630d4d0aa3f2',
+})
+
+
+def _corroborated_stage_one(chip, refs):
+    """Read-only candidate, never change the observed stage in the CSV."""
+    if (current().sha256 not in _CORROBORATED_REFERENCE_HASHES
+            or chip.get('kind') != 'special'
+            or chip.get('model_reference_status') != 'catalog_consistent'
+            or chip.get('amplification_reference_status') != 'field_absent'
+            or chip.get('player_amplification_level') not in ('', None)
+            or any(chip.get(k) not in ('', None) for k in (
+                'amplification_break_record_id', 'amplification_skill_group_id', 'amplification_skill_id'))):
+        return None
+    model=int(chip['model_id'])
+    evidence=_CORROBORATED_FIRST_STAGES.get(model)
+    if not evidence or refs.get((model,1))!=evidence[1] or refs.get((model,evidence[3] if len(evidence)>3 else 2))!=evidence[2]:
+        return None
+    return evidence[0]
+
+
+def cooperation(rows, refs, *, assume_absent_stage_one=False, allow_stage_invariant=False,
+                allow_corroborated_stage_one=False):
     settings=rows['support_settings.csv']
     if len(settings)!=1 or not settings[0]['selected_position_raw']: raise ValueError('selected formation absent')
     selected=settings[0]['selected_position_raw']
@@ -264,14 +325,51 @@ def cooperation(rows, refs):
         if uid in seen: raise ValueError('duplicate equipped chip')
         seen.add(uid)
         c=chips.get(uid)
-        if not c or c['kind']!='special': raise ValueError('unresolved special slot')
-        raw=c['player_amplification_level']; stage=int(raw) if raw else 1
-        model=int(c['model_id']); rid,pid,vals,pairs=refs[model,stage]
-        if raw and c.get('amplification_break_record_id')!=str(rid): raise ValueError('break record mismatch')
-        for i,v in enumerate(vals):totals[i]+=v
+        if not c or c['kind']!='special' or c.get('model_reference_status')!='catalog_consistent': raise ValueError('unresolved special slot')
+        raw=c['player_amplification_level']
+        model=int(c['model_id'])
+        if raw:
+            if c.get('amplification_reference_status')!='catalog_consistent_explicit_stage': raise ValueError('invalid explicit stage')
+        elif c.get('amplification_reference_status')!='field_absent' or any(c.get(k) not in ('',None) for k in ('amplification_break_record_id','amplification_skill_group_id','amplification_skill_id')):
+            raise ValueError('conflicting absent stage')
+        corroborated = _corroborated_stage_one(c, refs) if allow_corroborated_stage_one and not raw else None
+        if not raw and not assume_absent_stage_one and not corroborated:
+            if not allow_stage_invariant: raise ValueError('special amplification stage unobserved')
+            # A missing stage cannot change a property identical at every legal stage.
+            variants=[refs[model,k][2] for k in range(1,7) if (model,k) in refs]
+            if len(variants)!=6: raise ValueError('special model reference unavailable')
+            for i in range(4):
+                values={v[i] for v in variants}
+                totals[i]=totals[i]+next(iter(values)) if totals[i] is not None and len(values)==1 else None
+            details.append({'slot':int(r['slot_position']),'model':model,'stage':None,'stage_status':'stage_unobserved_invariants_only'})
+            continue
+        stage=int(raw) if raw else 1
+        rid,pid,vals,pairs=refs[model,stage]
+        if raw:
+            if c.get('amplification_break_record_id') != str(rid):
+                raise ValueError('break record mismatch')
+            # These are derived catalog IDs, not additional observed wire fields.
+            # Check that the CSV projection and the active reference agree before
+            # using the stage's property values in a candidate panel.
+            from .support_capacity import special_stage_skills
+            expected = special_stage_skills().get((model, stage))
+            if expected is None or (c.get('amplification_skill_group_id'),
+                    c.get('amplification_skill_id')) != tuple(map(str, expected)):
+                raise ValueError('special amplification skill reference mismatch')
+        for i,v in enumerate(vals):
+            if totals[i] is not None:totals[i]+=v
         for code,value in pairs:extra[code]=extra.get(code,0)+value
-        details.append({'slot':int(r['slot_position']),'model':model,'stage':stage,'stage_status':'explicit' if raw else 'absent_first_stage_candidate','break_id':rid,'property_id':pid,'bonus_raw':vals,'extra_raw':dict(pairs)})
-    return {'slots':details,'bonus_pp':[str(F(v,10)) for v in totals[:3]],'crit_damage_pp':str(F(totals[3],10)), 'property_new_raw':extra,'status':'candidate' if any(d['stage_status']!='explicit' for d in details) else 'explicit_stage_static_reference'}
+        details.append({'slot':int(r['slot_position']),'model':model,'stage':stage,'stage_status':'explicit' if raw else corroborated or 'absent_first_stage_candidate','break_id':rid,'property_id':pid,'bonus_raw':vals,'extra_raw':dict(pairs)})
+    partial=any(d['stage_status']=='stage_unobserved_invariants_only' for d in details)
+    statuses={d['stage_status'] for d in details}
+    if partial: status='stage_invariant_static_candidate'
+    elif 'absent_first_stage_candidate' in statuses: status='candidate'
+    elif statuses-{'explicit'}: status='corroborated_first_stage_candidate'
+    else: status='explicit_stage_static_reference'
+    pp=lambda v: None if v is None else str(F(v,10))
+    return {'slots':details,'bonus_pp':[pp(v) for v in totals[:3]],'crit_damage_pp':pp(totals[3]),
+            'property_new_raw':None if partial else extra,
+            'status':status}
 
 
 def food_stage_values(food, stages):
@@ -354,12 +452,12 @@ def read_doll_food_groups(directory=None):
     return result
 
 
-def element_food_projection(food,state,reference,*,scenario=False):
+def element_food_projection(food,state,reference,*,scenario=False,model_id=None):
     """Group-specific food candidate, not a verified final damage stat.
 
-    All seven group assignments are observed; cumulative thresholds and units
-    for element food are not yet verified at a completed stage. Preserve raw
-    static property values; never split all-element food into independent XP.
+    Physical group first-stage display is corroborated for model 1066 on the
+    reviewed reference snapshots. Other elements/stages remain hypotheses.
+    Preserve raw static property values; do not infer final damage.
     """
     out={'status':'unresolved','group_candidate':None,'group_basis':None,
          'xp_candidate':None,'stage_candidate':None,'property_raw_candidate':None}
@@ -378,4 +476,12 @@ def element_food_projection(food,state,reference,*,scenario=False):
     out.update(status='candidate',stage_candidate=stage,property_raw_candidate={} if stage==0 else dict(tiers[stage][2]),
                stage_basis='absent_zero_hypothesis' if state['status']=='field_absent' else 'element_cumulative_threshold_hypothesis',
                unit_status='unverified')
+    if (model_id == 1066 and group == 0 and stage == 1
+            and current().sha256 in _CORROBORATED_REFERENCE_HASHES
+            and state['status'] == 'partial_byte_layout_candidate'
+            and state.get('unmapped_nonzero') is False
+            and tiers[1][0] == 10 and tiers[1][2] == {39: 10}):
+        out.update(unit_status='screen_corroborated_first_stage',
+                   display_bonus_pp_candidate='1',
+                   stage_basis='screen_corroborated_first_stage_threshold_candidate')
     return out

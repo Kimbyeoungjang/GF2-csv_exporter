@@ -85,3 +85,47 @@ def test_bad_index_rejected(changed):
     changed.write_text(json.dumps(entry))
     with pytest.raises(ValueError): load_index(changed)
     assert check_backup('missing', reference_index=changed)['bundle'] == 'reference_unavailable'
+
+
+@pytest.mark.parametrize('kind', ['empty', 'duplicate', 'swapped_property', 'protocol_changed', 'reordered_property'])
+def test_hash_consistent_empty_or_duplicate_reference_rejected(tmp_path, kind):
+    from gfl2_packet_csv.reference_data import _snapshot, _inventory
+    data = dict(baseline().data)
+    name = 'static_tables/doll_class_caps.csv'
+    error = 'empty or duplicate rows'
+    if kind in ('swapped_property', 'reordered_property'):
+        name = 'static_tables/property_field_names.csv'
+        if kind == 'swapped_property':
+            data[name] = data[name].replace(b'2,Pow', b'2,MaxHp').replace(b'3,MaxHp', b'3,Pow')
+            error = 'unsupported static property namespace'
+        else:
+            lines = data[name].splitlines(keepends=True)
+            data[name] = lines[0] + b''.join(reversed(lines[1:]))
+    elif kind == 'protocol_changed':
+        name = 'static_tables/protocol_deferred_structure_catalog.csv'
+        data[name] = data[name].replace(b'chat_node', b'chat_other', 1)
+        error = 'unsupported protocol policy'
+    else:
+        lines = data[name].splitlines(keepends=True)
+        data[name] = lines[0] if kind == 'empty' else data[name] + lines[1]
+    snap = _snapshot(data)
+    pack = tmp_path/'synthetic.zip'
+    with zipfile.ZipFile(pack,'w',compression=zipfile.ZIP_DEFLATED) as z:
+        for n,b in data.items():
+            z.writestr(n,b)
+        z.writestr('reference_manifest.json',json.dumps({**snap.metadata(),'files':_inventory(data)}))
+    if kind == 'reordered_property':
+        assert load_pack(pack,hashlib.sha256(pack.read_bytes()).hexdigest()).sha256 == snap.sha256
+    else:
+        with pytest.raises(ValueError,match=error):
+            load_pack(pack,hashlib.sha256(pack.read_bytes()).hexdigest())
+    source=tmp_path/'source'
+    for n,b in data.items():
+        p=source/n;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b)
+    dest=tmp_path/'publish'
+    if kind == 'reordered_property':
+        assert publish(source,dest)['reference_sha256'] == snap.sha256
+    else:
+        with pytest.raises(ValueError,match=error):
+            publish(source,dest)
+        assert not list(dest.iterdir())

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import threading
 import zipfile
 from collections import Counter
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Any, Hashable
 
 from .wire_probe import WireDecodeError, iter_field_layout
+from .atomic_output import atomic_output
 
 # Debug is a diagnostic aid, not a recording database. Bound the per-event
 # indices independently of total counts to protect users on busy servers.
@@ -75,9 +75,6 @@ class SanitizedDebugRecorder:
 
     def __init__(self, output_dir: Path):
         self.output_dir = Path(output_dir)
-        self.root = self.output_dir / "debug_diagnostics"
-        self.packet_index = self.root / "matched_tcp_index.jsonl"
-        self.payload_index = self.root / "game_payload_index.jsonl"
         self._lock = threading.RLock()
         self._flow_ids: dict[Hashable, int] = {}
         self._packet_records: list[dict[str, Any]] = []
@@ -91,12 +88,6 @@ class SanitizedDebugRecorder:
         self._flow_limit_reached = False
         self._shape_keys = 0
         self._shape_rows = 0
-        # v1.4.x stored packet bodies on disk. Remove those legacy diagnostics
-        # as soon as a new capture session starts so an upgrade does not leave
-        # stale sensitive raw material beside the new metadata-only archive.
-        shutil.rmtree(self.root, ignore_errors=True)
-        (self.output_dir / "gfl2_packet_diagnostics.zip").unlink(missing_ok=True)
-
     def _flow_id(self, flow: Hashable) -> int:
         fid = self._flow_ids.get(flow)
         if fid is None:
@@ -116,10 +107,10 @@ class SanitizedDebugRecorder:
         return "8193+"
 
     @staticmethod
-    def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
-        with path.open("w", encoding="utf-8", newline="\n") as fp:
+    def _write_jsonl(archive: zipfile.ZipFile, name: str, records: list[dict[str, Any]]) -> None:
+        with archive.open(name, "w") as fp:
             for record in records:
-                fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                fp.write((json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
 
     def record_packet(self, flow: Hashable, seq: int, payload: bytes) -> None:
         if not payload:
@@ -176,12 +167,6 @@ class SanitizedDebugRecorder:
             if self._closed:
                 return {}
 
-            # Recreate staging from a fixed set of known-safe metadata records.
-            shutil.rmtree(self.root, ignore_errors=True)
-            self.root.mkdir(parents=True, exist_ok=True)
-            self._write_jsonl(self.packet_index, self._packet_records)
-            self._write_jsonl(self.payload_index, self._payload_records)
-
             manifest = {
                 "schema_id": "gfl2-packet-csv-debug",
                 "schema_version": 2,
@@ -229,26 +214,25 @@ class SanitizedDebugRecorder:
                     "payload_rows": self._payload_count - len(self._payload_records),
                 },
             }
-            (self.root / "debug_manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            (self.root / "PRIVACY.txt").write_text(
-                "This debug archive intentionally stores metadata only.\n"
-                "Packet bodies, assembled game payload bodies, IP addresses, ports,\n"
-                "login tokens, credentials, and other packet-content values are not stored.\n",
-                encoding="utf-8",
-            )
-
+            # Publish only generated metadata, never read an existing staging
+            # directory. Keep the previous complete ZIP if publication fails.
+            self.output_dir.mkdir(parents=True, exist_ok=True)
             bundle = self.output_dir / "gfl2_packet_diagnostics.zip"
-            tmp_bundle = bundle.with_suffix(bundle.suffix + ".tmp")
-            tmp_bundle.unlink(missing_ok=True)
-            with zipfile.ZipFile(tmp_bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-                for name in ("debug_manifest.json", "PRIVACY.txt", "matched_tcp_index.jsonl", "game_payload_index.jsonl"):
-                    zf.write(self.root / name, name)
-            tmp_bundle.replace(bundle)
+            with atomic_output(bundle) as temporary:
+                with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                    zf.writestr("debug_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                    zf.writestr("PRIVACY.txt",
+                        "This debug archive intentionally stores metadata only.\n"
+                        "Packet bodies, assembled game payload bodies, IP addresses, ports,\n"
+                        "login tokens, credentials, and other packet-content values are not stored.\n")
+                    self._write_jsonl(zf, "matched_tcp_index.jsonl", self._packet_records)
+                    self._write_jsonl(zf, "game_payload_index.jsonl", self._payload_records)
+                with zipfile.ZipFile(temporary) as zf:
+                    expected = {"debug_manifest.json", "PRIVACY.txt", "matched_tcp_index.jsonl", "game_payload_index.jsonl"}
+                    if len(zf.namelist()) != len(expected) or set(zf.namelist()) != expected or zf.testzip():
+                        raise ValueError("diagnostic ZIP verification failed")
             manifest["bundle"] = str(bundle)
             self._closed = True
-            shutil.rmtree(self.root, ignore_errors=True)
             self._flow_ids.clear()
             self._packet_records.clear()
             self._payload_records.clear()

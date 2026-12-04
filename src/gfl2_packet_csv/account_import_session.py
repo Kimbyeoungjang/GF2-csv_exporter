@@ -9,6 +9,7 @@ import csv
 from .bundle_import import read_bundle, bound_archive_digest
 from .panel_references import read_static_csv, read_panel_state
 from .equipment_state import read_equipment_state
+from .common_key_copy_links import from_bundle as copy_links_from_bundle
 from .account_panel import _panel_from_bundle
 from .account_semantics import _semantics_from_bundle
 from .growth_skill_state import growth_skill_states
@@ -62,12 +63,16 @@ def _read_account_session(path, *, panel_state_csv=None, equipment_state_csv=Non
     es, equipment = _optional(lambda p: read_equipment_state(p, path, bundle), equipment_path)
     if require_sidecars and (ps != 'valid' or es != 'valid'):
         raise ValueError('required state CSV missing or invalid')
+    copies = copy_links_from_bundle(bundle)
+    cs = 'valid' if copies is not None else 'missing'
     from .reference_data import current
     result = {
         'schema': SCHEMA,
         'reference_data': current().metadata(),
         'bundle_sha256': bundle.archive_sha256,
         'sidecar_status': {'panel_state': ps, 'equipment_state': es},
+        'common_key_copy_links_status': cs,
+        'common_key_copy_links': copies,
         'rows': bundle.rows,
         'panel': _panel_from_bundle(bundle, state if state is not None else (None, {}), static),
         'semantics': _semantics_from_bundle(bundle, equipment),

@@ -7,6 +7,7 @@ import csv
 from . import doll_stat_catalog as ds, helix_effect_catalog as he
 from . import weapon_property_catalog as wp, common_key_enhancement_catalog as ck
 from .equipment_graph_audit import audit_equipment_graph
+from .doll_growth_catalog import affinity_panel_level
 CORE=(2,3,5)
 AFFIX_FIELD_CANDIDATES={1:2,9:9,29:29}
 HERE=files('gfl2_packet_csv.static_tables')
@@ -102,7 +103,7 @@ def ledger(bundle, *, assume_absent_calibration_base=False):
         co=stage_options(st,cls)
         if co is None: withheld.append('class')
         else: comp.extend(co[0]);differences['class']=candidate_difference(*co)
-        al=int_or_none(p['affinity_level']); stages={1:(),**aff[did]}
+        al=affinity_panel_level(int_or_none(p['affinity_level']),int_or_none(p.get('affinity_cumulative_xp')),p.get('affinity_reference_status')); stages={1:(),**aff[did]}
         # Explicit scenario: reference freezes at level 5, not proof of no later effect.
         ao=stage_options(stages,min(al,5) if al is not None else None)
         if ao is None: withheld.append('affinity')

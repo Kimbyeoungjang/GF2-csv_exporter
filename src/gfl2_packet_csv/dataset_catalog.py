@@ -22,6 +22,8 @@ from .dorm_costumes import FILE as DORM_FILE, HEADERS as DORM_HEADERS
 from .attachment_affixes import FILE as AFFIX_FILE, HEADERS as AFFIX_HEADERS
 from .progress_snapshot import GROUP_HEADERS, ENTRY_HEADERS, GROUPS_FILE, ENTRIES_FILE
 
+from .common_key_copy_links import FILE as COPY_FILE, HEADERS as COPY_HEADERS
+
 CORE_HEADERS = {
     'dolls.csv': 'doll_id level rank class_stage class_stage_reference_status weapon_uid grade_record_id_candidate rank_reference_status',
     'weapons.csv': 'uid item_id level rank equipped_doll_id owner_reference_status weapon_skin_item_id weapon_skin_reference_status static_level_cap static_rank_cap level_reference_status rank_reference_status',
@@ -57,6 +59,11 @@ KEYS = {
 KEYS = {k:v.split() for k,v in KEYS.items()}
 KEYS.update(ADD_DETAILS.KEYS)
 assert HEADERS.keys() == KEYS.keys()
+HEADERS[COPY_FILE] = COPY_HEADERS
+KEYS[COPY_FILE] = ['uid']
+
+def contract_headers(contract):
+    return HEADERS if contract == 36 else {k:v for k,v in HEADERS.items() if k != COPY_FILE}
 CORE_PACKETS = {'dolls.csv':11101,
                 'weapons.csv':11021,'attachments.csv':11061,'common_keys.csv':11138,'items.csv':11211}
 
@@ -91,7 +98,7 @@ def build_catalog(root: Path, members, manifest: dict) -> dict:
     source_sections = {name:[section for section, ff in SECTION_FILES.items() if name in ff] for name in EXT_HEADERS}
     source_sections['doll_saved_strategies.csv'] = source_sections['doll_saved_strategy_skills.csv'] = ['dolls']
     result = {}
-    for name in sorted(set(HEADERS)):
+    for name in sorted(contract_headers(manifest.get('account_data_contract',35))):
         present = name in names
         state = 'observed_projection' if present else 'not_emitted'
         if name in CORE_PACKETS:

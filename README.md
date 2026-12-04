@@ -7,7 +7,7 @@
 - 인형, 무기, 부착물, 공용키, 리몰딩, 아이템, 제대 정보 수집
 - 숙소·아바타, 지원소대 설정·편성·소자, 계정 진행도·업적 수집
 - 인형 육성, 결합도, 스킬 및 장비 상태 저장
-- 로그인 데이터 12종 수집 진행 및 해독 결과 표시
+- 로그인 데이터 13종(관리실 포함) 수집 진행 및 해독 결과 표시
 - CSV 자동 저장, ZIP 백업 및 업데이트 확인
 
 ## 사용 방법
@@ -24,13 +24,13 @@
 
 | 파일 | 내용 |
 | --- | --- |
-| `gfl2_user_csv_bundle.zip` | 정상 완료된 계정 백업 (기본 CSV 44종, 능력치·장비 상태 CSV 2종, JSON 2종) |
+| `gfl2_user_csv_bundle.zip` | 정상 완료된 계정 백업 (기본 CSV 45종, 능력치·장비 상태 CSV 2종, JSON 2종) |
 | `GFL2-Exporter-Log_*.txt` | 정상 완료 작업 로그 |
 | `gfl2_packet_backup/` | 개별 CSV, 미완료 백업 및 진단 파일 |
 
-백업 ZIP은 실행 파일이 있는 폴더에 저장됩니다. 추가 상태 CSV 생성에 실패하면 기본 백업은 유지됩니다.
+백업 ZIP은 실행 파일이 있는 폴더에 저장됩니다. 능력치·장비 상태 CSV 생성에 실패하면 정상 백업을 덮어쓰지 않습니다.
 
-12종 수집·해독이 완료되지 않으면 부분 백업으로 저장하며, 기존 정상 백업을 덮어쓰거나 게임을 종료하지 않습니다. 수집이 진행되지 않는 경우 게임을 종료하고 캡처부터 다시 시작해 주세요.
+13종 수집·해독이 완료되지 않으면 부분 백업으로 저장하며, 기존 정상 백업을 덮어쓰거나 게임을 종료하지 않습니다. 수집이 진행되지 않는 경우 게임을 종료하고 캡처부터 다시 시작해 주세요.
 
 ## 보안 및 개인정보
 
@@ -40,18 +40,25 @@
 
 ## 소스 실행 및 빌드
 
-Python 3.11~3.13이 필요합니다.
+Windows 소스 실행 및 EXE 빌드는 CPython 3.14.10 이상 3.14.x x64 (일반 GIL 빌드) 및 OpenSSL 3.5.9 이상 3.5.x를 요구합니다. 오프라인 CSV 검사/Importer는 기존 Python 3.11~3.13도 유지합니다. 정식 Windows 실행 파일은 아래 배포 체크리스트에 따라 해당 빌드를 검증해야 합니다.
 
 - 소스 실행: `start_packet_csv_exporter.bat`
-- EXE 빌드: `build_exe.bat`
+- 원클릭 빌드 및 ZIP 생성: `build_exe.bat` (자동 검사가 통과하면 로컬 ZIP 생성)
+- 공개 배포 적합성 검증: `build_exe.bat --resume --strict-release`
+- EXE만 빌드: `build_exe.bat --build-only`
+- 검토 후 재빌드 없이 재개: `build_exe.bat --resume`
 
-배포용 소스 ZIP 생성: `python packaging/public_source.py GFL2-Packet-CSV-Exporter-v1.6.0-source.zip`
+모든 정상 단계는 확인 입력 없이 자동 진행합니다. 빌드 무결성, 실제 고지 파일 누락·해시 및 OSV 검사는 필수입니다. 수동 공개 검토 기록만 없는 경우에는 성공으로 종료하고 `internal/release-work/<실행 ID>/local-artifacts-*/`에 로컬 Windows ZIP (`-win64-LOCAL-ONLY.zip`), 공개 소스 ZIP, 독립 Importer ZIP 및 체크섬을 생성합니다. 로컬 Windows ZIP은 공개 배포용이 아닙니다. 공개 검토까지 완료된 경우에만 `release/<실행 ID>/`에 정식 이름의 Windows ZIP과 기타 산출물을 생성합니다. `release-readiness-*.json`에서 자동 검사 오류와 미완료 공개 검토를 구분합니다.
+
+## 개발자용 로컬 참조 팩
+
+GUI에서 승인된 로컬 `reference_data.json` 또는 API의 `api/v1/manifest.json`을 선택할 수 있습니다. 설정은 재시작 후에도 유지되며 실패 시 온라인으로 자동 대체하지 않습니다. 일반 사용 시에는 기본값을 유지하세요.
 
 ## 참조 데이터
 
 캡처 전에 승인된 참조 데이터를 확인합니다. 인터넷 연결이 없거나 갱신에 실패하면 검증된 로컬 참조 데이터를 사용합니다. 이전 참조 팩은 `reference_data/versions/`에 보존하며, 백업 manifest에는 사용한 참조 데이터의 식별 해시를 기록합니다.
 
-[GF2Tools API](https://github.com/Kimbyeoungjang/GF2Tools-api)의 `main` 브랜치에서 승인된 참조 팩만 가져옵니다. 최초 실행에도 승인된 내장 팩을 사용할 수 있습니다. 오프라인 사용을 강제하려면 실행 폴더에 빈 `reference_api_url.txt`를 만드세요.
+공식 [GF2Tools API](https://github.com/Kimbyeoungjang/GF2Tools-api)의 `main` 브랜치에서 승인된 참조 팩만 가져옵니다. 최초 실행에도 승인된 내장 팩을 사용할 수 있습니다. 오프라인 사용을 강제하려면 실행 폴더에 빈 `reference_api_url.txt`를 만드세요.
 
 ## 참고 사항
 

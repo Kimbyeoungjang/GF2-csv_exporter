@@ -13,12 +13,34 @@ import tempfile
 import urllib.request
 import urllib.parse
 import urllib.error
+from . import __version__
 from .reference_data import (BASELINE_SHA256, baseline, load_index, parse_index,
                              use_snapshot, _unique)
 
 # Same public static origin as GF2Tools remote_catalog.py.
 DEFAULT_API_BASE = "https://raw.githubusercontent.com/Kimbyeoungjang/GF2Tools-api/main/api/v1"
-MAX_METADATA = 256 * 1024
+# The shared manifest also carries image ZIP member inventories (thousands of
+# paths). Keep a bounded response but do not apply the small index limit to it.
+MAX_METADATA = 8 * 1024 * 1024
+MAX_REFERENCE_INDEX = 8192
+
+
+class ReferenceResponseTooLarge(ValueError):
+    pass
+
+
+def _failure_code(exc):
+    # Fixed vocabulary only: never expose URLs, paths, credentials or server bodies.
+    if isinstance(exc, ReferenceResponseTooLarge):
+        return 'size-limit'
+    if isinstance(exc, urllib.error.HTTPError):
+        return 'http-error'
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, http.client.HTTPException)):
+        return 'network-error'
+    if isinstance(exc, OSError):
+        return 'io-error'
+    return 'validation-error'
+
 _FAILURES = (OSError, ValueError, TypeError, KeyError, ArithmeticError, EOFError, RecursionError, http.client.HTTPException)
 SEED_INDEX = Path(__file__).resolve().parent / "reference_seed" / "reference_data.json"
 
@@ -28,6 +50,7 @@ class Selection:
     index: Path | None
     identity: str
     status: str
+    failure_code: str = ""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -61,7 +84,7 @@ def configured_base(root):
 
 def _get(url, limit):
     request = urllib.request.Request(url, method='GET', headers={
-        'User-Agent': 'GFL2-CSV-Exporter-reference/1.6.0', 'Accept-Encoding': 'identity'})
+        'User-Agent': f'GFL2-CSV-Exporter-reference/{__version__}', 'Accept-Encoding': 'identity'})
     # No ambient proxy credentials, no cookies, no cross-origin redirects.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     with opener.open(request, timeout=5) as response:
@@ -69,7 +92,7 @@ def _get(url, limit):
             raise ValueError('reference redirect rejected')
         data = response.read(limit + 1)
     if len(data) > limit:
-        raise ValueError('reference response too large')
+        raise ReferenceResponseTooLarge('reference response too large')
     return data
 
 
@@ -204,15 +227,18 @@ def _local(cache):
 
 
 def _approved(base, get):
-    manifest = _json(get(base + '/manifest.json', MAX_METADATA))
+    raw = get(base + '/manifest.json', MAX_METADATA)
+    if len(raw) > MAX_METADATA:
+        raise ReferenceResponseTooLarge('reference manifest too large')
+    manifest = _json(raw)
     ref = manifest.get('exporter_reference')
     if (manifest.get('schema_version') != 2 or not isinstance(ref, dict) or ref.get('status') != 'approved'
             or ref.get('latest') != 'exporter-reference/latest.json'
             or ref.get('approval') != 'exporter-reference/approval.json'):
         raise ValueError('no current approved reference')
     prefix = base + '/exporter-reference/'
-    entry = parse_index(get(prefix + 'latest.json', 8192))
-    approval = _json(get(prefix + 'approval.json', 8192))
+    entry = parse_index(get(prefix + 'latest.json', MAX_REFERENCE_INDEX))
+    approval = _json(get(prefix + 'approval.json', MAX_REFERENCE_INDEX))
     identity = entry['reference_sha256']
     if (ref.get('reference_sha256') != identity or approval.get('reference_sha256') != identity
             or approval.get('schema') != 'gf2-reference-approval-1' or approval.get('status') != 'approved'
@@ -226,15 +252,61 @@ def _approved(base, get):
             or ('reference_static_code_sha256' in manifest and
                 approval['static_code_sha256'] != manifest['reference_static_code_sha256'])):
         raise ValueError('reference approval mismatch')
-    immutable = parse_index(get(prefix + identity + '/reference_data.json', 8192))
+    immutable = parse_index(get(prefix + identity + '/reference_data.json', MAX_REFERENCE_INDEX))
     if immutable != entry:
         raise ValueError('reference index mismatch')
     return prefix, entry
 
 
-def refresh(root, *, get=_get):
+def _local_approved_index(manifest_path):
+    """Use the same approval and immutable-index contract as HTTPS, without network."""
+    root = manifest_path.parent.resolve()
+    base = 'local-api'
+    def get(url, limit):
+        relative = url.removeprefix(base + '/')
+        if not url.startswith(base + '/') or not re.fullmatch(r'[A-Za-z0-9._/-]+', relative):
+            raise ValueError('invalid local API path')
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError('local API path escapes root')
+        with path.open('rb') as f:
+            data = f.read(limit + 1)
+        if len(data) > limit:
+            raise ReferenceResponseTooLarge('local metadata too large')
+        return data
+    _, entry = _approved(base, get)
+    index = (root / 'exporter-reference' / entry['reference_sha256'] / 'reference_data.json').resolve()
+    if not index.is_relative_to(root) or not (index.parent / entry['file']).resolve().is_relative_to(root):
+        raise ValueError('local API reference escapes root')
+    if _read_entry(index) != entry:
+        raise ValueError('local API reference changed')
+    return index, entry
+
+
+def select_local(root, index):
+    """Use a trusted explicit index or API manifest, isolated from online cache."""
+    index = Path(index).resolve()
+    approved_entry = None
+    if index.name == 'manifest.json':
+        index, approved_entry = _local_approved_index(index)
+    entry = _read_entry(index)
+    if approved_entry is not None and entry != approved_entry:
+        raise ValueError('local API reference changed')
+    if _validate(index).sha256 != entry['reference_sha256']:
+        raise ValueError('local reference identity mismatch')
+    with (index.parent / entry['file']).open('rb') as f:
+        raw = f.read(entry['bytes'] + 1)
+    cache = Path(root) / 'reference_test_data'
+    cache.mkdir(parents=True, exist_ok=True)
+    selected = _install(cache, entry, raw)
+    return Selection(selected.index, selected.identity, 'developer-local')
+
+
+def refresh(root, *, get=_get, local_index=None):
     """Select one immutable index before the helper starts; never network in helper."""
     root = Path(root)
+    if local_index is not None:
+        return select_local(root, local_index)
     cache = root / 'reference_data'
     fallback = _local(cache)
     try:
@@ -253,5 +325,5 @@ def refresh(root, *, get=_get):
             return _install(cache, entry, raw)
         _atomic(cache / 'active.json', _encoded(entry))
         return Selection(index, snap.sha256, 'current')
-    except _FAILURES:
-        return Selection(fallback.index, fallback.identity, 'fallback')
+    except _FAILURES as exc:
+        return Selection(fallback.index, fallback.identity, 'fallback', _failure_code(exc))

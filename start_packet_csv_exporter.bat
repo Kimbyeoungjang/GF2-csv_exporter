@@ -5,8 +5,11 @@ cd /d "%~dp0"
 
 set "APP_NAME=GFL2 Packet CSV Exporter"
 set "APP_ROOT=%~dp0"
+set "PYTHONHOME="
+set "PYTHONNOUSERSITE=1"
+set "PIP_CONFIG_FILE=NUL"
 set "PYTHONPATH=%APP_ROOT%src"
-set "APP_VERSION=1.6.0"
+set "APP_VERSION=1.6.1"
 set "VENV_DIR=.venv"
 set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
 set "LOG_DIR=logs"
@@ -42,23 +45,30 @@ exit /b 0
 if not exist "%VENV_PY%" (
   echo [%APP_NAME%] Creating isolated Python environment...
   >>"%BOOT_LOG%" echo Creating virtual environment.
-  py -3.13 -m venv "%VENV_DIR%" >>"%BOOT_LOG%" 2>&1 || py -3.12 -m venv "%VENV_DIR%" >>"%BOOT_LOG%" 2>&1 || py -3.11 -m venv "%VENV_DIR%" >>"%BOOT_LOG%" 2>&1 || python -m venv "%VENV_DIR%" >>"%BOOT_LOG%" 2>&1
+  py -3.14 -I packaging\build_inventory.py preflight >>"%BOOT_LOG%" 2>&1
+  if errorlevel 1 exit /b 1
+  py -3.14 -m venv "%VENV_DIR%" >>"%BOOT_LOG%" 2>&1
   if errorlevel 1 exit /b 1
 )
+
+"%VENV_PY%" -I packaging\build_inventory.py preflight >>"%BOOT_LOG%" 2>&1
+if errorlevel 1 exit /b 1
 
 REM Verify imports and that PyDivert exposes a WinDivert class.
 REM recv(timeout=...) is intentionally NOT required: PyDivert 3.1.3 uses blocking recv(),
 REM and the capture backend already supports both API variants safely.
-"%VENV_PY%" -c "import PySide6,psutil,pydivert,gfl2_packet_csv; D=getattr(pydivert,'WinDivert',None) or getattr(pydivert,'Divert',None); assert D is not None; from gfl2_packet_csv.gui import main" >nul 2>>"%BOOT_LOG%"
+"%VENV_PY%" -c "import PySide6,shiboken6,psutil,pydivert,gfl2_packet_csv; assert PySide6.__version__ == shiboken6.__version__ and tuple(map(int,PySide6.__version__.split('.'))) >= (6,12,1); D=getattr(pydivert,'WinDivert',None) or getattr(pydivert,'Divert',None); assert D is not None; from gfl2_packet_csv.gui import main" >nul 2>>"%BOOT_LOG%"
 if not errorlevel 1 exit /b 0
 
 echo [%APP_NAME%] Runtime is incomplete. Repairing dependencies...
 >>"%BOOT_LOG%" echo Runtime validation failed. Repair install starts.
-"%VENV_PY%" -m pip install --disable-pip-version-check --upgrade pip setuptools wheel >>"%BOOT_LOG%" 2>&1
+"%VENV_PY%" -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir --disable-pip-version-check --upgrade pip setuptools wheel >>"%BOOT_LOG%" 2>&1
 if errorlevel 1 exit /b 1
-"%VENV_PY%" -m pip install --disable-pip-version-check --upgrade -e . >>"%BOOT_LOG%" 2>&1
+"%VENV_PY%" -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir "pydivert>=3.1.3,<4" "psutil>=6,<8" "PySide6-Essentials>=6.12.1,<7" >>"%BOOT_LOG%" 2>&1
 if errorlevel 1 exit /b 1
-"%VENV_PY%" -c "import PySide6,psutil,pydivert,gfl2_packet_csv; D=getattr(pydivert,'WinDivert',None) or getattr(pydivert,'Divert',None); assert D is not None; from gfl2_packet_csv.gui import main" >>"%BOOT_LOG%" 2>&1
+"%VENV_PY%" -m pip --isolated install --no-index --no-deps --no-build-isolation -e . >>"%BOOT_LOG%" 2>&1
+if errorlevel 1 exit /b 1
+"%VENV_PY%" -c "import PySide6,shiboken6,psutil,pydivert,gfl2_packet_csv; assert PySide6.__version__ == shiboken6.__version__ and tuple(map(int,PySide6.__version__.split('.'))) >= (6,12,1); D=getattr(pydivert,'WinDivert',None) or getattr(pydivert,'Divert',None); assert D is not None; from gfl2_packet_csv.gui import main" >>"%BOOT_LOG%" 2>&1
 if errorlevel 1 exit /b 1
 >>"%BOOT_LOG%" echo Runtime validation passed after repair.
 exit /b 0
@@ -70,7 +80,7 @@ if not errorlevel 1 exit /b 0
 echo [%APP_NAME%] Preparing Windows capture helper...
 >>"%BOOT_LOG%" echo Building windows-packet-capture.exe for version %APP_VERSION%.
 if not exist "%HELPER_DIR%" mkdir "%HELPER_DIR%" >nul 2>&1
-"%VENV_PY%" -m pip install --disable-pip-version-check --upgrade pyinstaller >>"%BOOT_LOG%" 2>&1
+"%VENV_PY%" -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir --disable-pip-version-check --upgrade "pyinstaller>=6.15,<7" >>"%BOOT_LOG%" 2>&1
 if errorlevel 1 exit /b 1
 set "BUILD_INPUT="
 for /f "delims=" %%H in ('"%VENV_PY%" packaging\helper_build_stamp.py fingerprint') do set "BUILD_INPUT=%%H"
@@ -98,6 +108,11 @@ if exist "%VENV_PY%" (
   exit /b
 )
 REM Select an interpreter before running: a valid check can return 4 or 8.
+py -3.14 -c "import sys" >nul 2>&1
+if not errorlevel 1 (
+  py -3.14 -S -m gfl2_packet_csv.cli check-backup "%BACKUP_ARG%"
+  exit /b
+)
 py -3.13 -c "import sys" >nul 2>&1
 if not errorlevel 1 (
   py -3.13 -S -m gfl2_packet_csv.cli check-backup "%BACKUP_ARG%"
@@ -113,7 +128,7 @@ if not errorlevel 1 (
   py -3.11 -S -m gfl2_packet_csv.cli check-backup "%BACKUP_ARG%"
   exit /b
 )
-echo Python 3.11-3.13 is required.
+echo Python 3.11-3.14 is required.
 exit /b 2
 
 

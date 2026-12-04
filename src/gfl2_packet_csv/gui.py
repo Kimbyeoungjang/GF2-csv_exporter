@@ -10,12 +10,16 @@ import time
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QTimer, QUrl, Signal, QSettings
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QFileDialog,
     QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QLineEdit,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -35,9 +39,10 @@ from .ipc import ipc_root
 from .capture import passive_capture_preflight
 from .ipc import cleanup_stale_ipc, control_path_for, event_path_for, read_events, write_control
 from .reference_sync import refresh as refresh_reference
+from .local_reference_settings import KEY as LOCAL_REF_KEY, LocalReferenceSettings
 from .update_check import configured_repository, fetch_latest_release, is_newer_version
 from . import __version__
-from .update_engine import download_and_stage, launch_staged_update, prepare_recovery
+from .update_engine import automatic_update_available, download_and_stage, launch_staged_update, prepare_recovery
 
 _TARGET_PROCESS = "GF2_Exilium"
 
@@ -114,6 +119,13 @@ class PacketExporterWindow(QMainWindow):
         self._updating = False
         self._reference_checking = False
         self._closing = False
+        self._settings = QSettings("GF2Tools", "PacketCSVExporter")
+        self._local_settings_error = False
+        try:
+            self._local_settings = LocalReferenceSettings.decode(self._settings.value(LOCAL_REF_KEY, "", type=str))
+        except (ValueError, TypeError):
+            self._local_settings = LocalReferenceSettings()
+            self._local_settings_error = True
         self._reference_index = None
         self._reference_identity = None
         self._update_signals = _UpdateSignals(self)
@@ -186,6 +198,10 @@ class PacketExporterWindow(QMainWindow):
         button_row.addWidget(self.stop_button)
         button_row.addWidget(diagnose)
         button_row.addWidget(open_button)
+        self.local_reference_button = QPushButton("로컬 참조 설정")
+        self.local_reference_button.clicked.connect(self._choose_local_reference)
+        self._update_local_reference_button()
+        button_row.addWidget(self.local_reference_button)
         button_row.addStretch(1)
         capture_layout.addLayout(button_row)
         self.save_debug_checkbox = QCheckBox("디버그 진단 저장")
@@ -194,7 +210,6 @@ class PacketExporterWindow(QMainWindow):
         capture_layout.addWidget(self.save_debug_checkbox)
         outer.addWidget(capture_panel)
         updater_row = QHBoxLayout()
-        updater_row.addWidget(QLabel(f"버전 {__version__}"))
         self.update_btn = QPushButton("업데이트 확인")
         self.update_btn.clicked.connect(lambda: self.start_update_check(manual=True))
         updater_row.addWidget(self.update_btn)
@@ -267,8 +282,10 @@ class PacketExporterWindow(QMainWindow):
         dialog.setText(f"새 버전 {release.version}이 있습니다.")
         dialog.setInformativeText(f"현재 버전: {__version__}\n\n설치할까요? 나중에 설치해도 계속 사용할 수 있습니다.")
         install = None
-        if getattr(sys, "frozen", False) and release.asset_url:
+        if getattr(sys, "frozen", False) and automatic_update_available(release):
             install = dialog.addButton("업데이트", QMessageBox.ButtonRole.AcceptRole)
+        else:
+            dialog.setInformativeText("릴리스 페이지에서 수동으로 설치할 수 있습니다.")
         page = dialog.addButton("릴리스 페이지", QMessageBox.ButtonRole.ActionRole)
         dialog.addButton("나중에", QMessageBox.ButtonRole.RejectRole)
         dialog.exec()
@@ -328,12 +345,16 @@ class PacketExporterWindow(QMainWindow):
             with capture_lock():
                 launch_staged_update(staged, _application_root())
         except Exception as exc:
+            shutil.rmtree(staged.work_dir, ignore_errors=True)
             self._updating = False
             self.update_btn.setEnabled(True)
             self.start_button.setEnabled(True)
             self.update_progress.hide()
+            self.status_label.setText("업데이트 실패 · 기존 버전을 계속 사용할 수 있습니다.")
             QMessageBox.warning(self, "업데이트 실패", str(exc))
             return
+        self._updating = False
+        self._closing = True
         self.status_label.setText("다운로드 완료 · 프로그램을 종료하고 업데이트합니다.")
         QApplication.instance().quit()
 
@@ -396,19 +417,76 @@ class PacketExporterWindow(QMainWindow):
         self._helper_process = HelperProcess.launch(helper, params)
         return self._helper_process is not None
 
+    def _update_local_reference_button(self) -> None:
+        state = "확인 필요" if self._local_settings_error else ("ON" if self._local_settings.enabled else "OFF")
+        self.local_reference_button.setText(f"로컬 참조 설정 · {state}")
+        self.local_reference_button.setToolTip("개발자용 로컬 참조 팩 설정. 재시작 후에도 유지됩니다.")
+
+    def _choose_local_reference(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("로컬 참조 설정")
+        layout = QVBoxLayout(dialog)
+        enabled = QCheckBox("개발자용 로컬 참조 팩")
+        enabled.setChecked(self._local_settings.enabled)
+        layout.addWidget(enabled)
+        row = QHBoxLayout()
+        path = QLineEdit(self._local_settings.path)
+        path.setReadOnly(True)
+        path.setMinimumWidth(360)
+        browse = QPushButton("파일 선택")
+        def select():
+            chosen, _ = QFileDialog.getOpenFileName(dialog, "API manifest.json 또는 참조 팩 선택", path.text(), "API manifest (manifest.json);;참조 팩 (reference_data.json);;JSON (*.json)")
+            if chosen:
+                path.setText(chosen)
+                enabled.setChecked(True)
+        browse.clicked.connect(select)
+        row.addWidget(path, 1)
+        row.addWidget(browse)
+        layout.addLayout(row)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        def save():
+            if enabled.isChecked() and (not path.text() or not Path(path.text()).is_file()):
+                QMessageBox.warning(dialog, "로컬 참조 설정", "유효한 참조 JSON 파일을 선택하세요.")
+                return
+            updated = LocalReferenceSettings(enabled.isChecked(), path.text())
+            old = self._settings.value(LOCAL_REF_KEY, "", type=str)
+            self._settings.setValue(LOCAL_REF_KEY, updated.encode())
+            self._settings.sync()
+            if self._settings.status() != QSettings.Status.NoError:
+                self._settings.setValue(LOCAL_REF_KEY, old)
+                self._settings.sync()
+                QMessageBox.warning(dialog, "로컬 참조 설정", "설정 저장 실패")
+                return
+            self._local_settings = updated
+            self._local_settings_error = False
+            self._update_local_reference_button()
+            dialog.accept()
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
     def _start_capture(self) -> None:
         if self._capture_active or self._updating or self._reference_checking:
+            return
+        try:
+            if self._local_settings_error:
+                raise ValueError('invalid local reference settings')
+            local_index = self._local_settings.active_index
+        except ValueError:
+            self.status_label.setText("로컬 참조 설정을 확인하세요.")
             return
         self._reference_checking = True
         self.start_button.setEnabled(False)
         self.update_btn.setEnabled(False)
         self.save_debug_checkbox.setEnabled(False)
+        self.local_reference_button.setEnabled(False)
         self.status_label.setText("참조 데이터 확인 중…")
         root = _application_root()
 
         def worker():
             try:
-                result = refresh_reference(root)
+                result = refresh_reference(root, local_index=local_index)
             except Exception:
                 result = None
             self._update_signals.reference_ready.emit(result)
@@ -422,12 +500,30 @@ class PacketExporterWindow(QMainWindow):
         self.start_button.setEnabled(True)
         self.update_btn.setEnabled(not self._update_check_started)
         self.save_debug_checkbox.setEnabled(True)
+        self.local_reference_button.setEnabled(True)
         if selection is None:
             self.status_label.setText("참조 데이터 확인 실패 · 다시 시도하세요.")
             return
         self._reference_index = selection.index
         self._reference_identity = selection.identity
-        self._begin_capture(selection)
+        try:
+            self._begin_capture(selection)
+        except OSError as exc:
+            if self._capture_active or self._helper_process is not None:
+                raise
+            self._discard_unstarted_capture()
+            self.status_label.setText("캡처 준비 실패 · 저장 폴더 및 권한을 확인하세요.")
+            self.activity_log.append(f"[오류] 캡처 준비 실패: {type(exc).__name__}")
+
+    def _discard_unstarted_capture(self) -> None:
+        # Only called when no helper was started. Do not touch backup files.
+        for path in (self._event_path, self._control_path):
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._event_path = self._control_path = None
 
     def _begin_capture(self, selection) -> None:
         process = _TARGET_PROCESS
@@ -463,8 +559,13 @@ class PacketExporterWindow(QMainWindow):
 
         self.activity_log.append(f"[시작] CSV Exporter v{__version__} · 데이터 백업 시작")
         label = {"updated": "갱신 완료", "current": "최신", "local": "로컬", "cached": "캐시",
-                 "baseline": "내장", "fallback": "갱신 불가 · 기존 데이터 사용"}.get(selection.status, "확인 완료")
+                 "developer-local": "개발자 로컬 팩", "baseline": "내장", "fallback": "갱신 불가 · 기존 데이터 사용"}.get(selection.status, "확인 완료")
         self.activity_log.append(f"[참조 데이터] {label} · {selection.identity[:12]}")
+        failure_label = {"size-limit": "응답 용량 제한 초과", "http-error": "API HTTP 응답 오류",
+                         "network-error": "네트워크 연결 오류", "io-error": "파일 입출력 오류",
+                         "validation-error": "참조 자료 검증 실패"}.get(selection.failure_code)
+        if failure_label:
+            self.activity_log.append(f"[참조 데이터] 갱신 실패 원인: {failure_label}")
         self.activity_log.append("[설정] 디버그 데이터: " + ("생성" if self.save_debug_checkbox.isChecked() else "생성 안 함"))
         self.activity_log.append("[준비] 관리자 캡처 도구 실행 및 게임 연결 확인 중")
         self.status_label.setText("캡처 도구 시작 중…")
@@ -473,11 +574,14 @@ class PacketExporterWindow(QMainWindow):
         except Exception as exc:
             self.status_label.setText("캡처 도구 시작 실패")
             self.activity_log.append(f"[오류] {type(exc).__name__}")
+            if self._helper_process is None:
+                self._discard_unstarted_capture()
             QMessageBox.critical(self, "캡처 시작 실패", f"캡처 도구 실행 실패 ({type(exc).__name__})")
             return
         if not launched:
             self.status_label.setText("관리자 권한 요청이 취소되었습니다.")
             self.activity_log.append("[캡처] Windows 관리자 권한 요청이 취소되었습니다.")
+            self._discard_unstarted_capture()
             return
 
         self._capture_active = True
@@ -485,6 +589,7 @@ class PacketExporterWindow(QMainWindow):
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.save_debug_checkbox.setEnabled(False)
+        self.local_reference_button.setEnabled(False)
         self._ipc_timer.start()
 
     def _cancel_capture(self) -> None:
@@ -578,7 +683,7 @@ class PacketExporterWindow(QMainWindow):
         if kind == "account_section":
             label = str(event.get("label") or "데이터")
             completed = int(event.get("completed") or 0)
-            total = int(event.get("total") or 12)
+            total = int(event.get("total") or len(ACCOUNT_LABELS))
             self.activity_log.append(f"[수집] {label} 데이터 수신 · {completed}/{total}종")
             return
         if kind == "capture_ready":
@@ -593,7 +698,7 @@ class PacketExporterWindow(QMainWindow):
             return
         if kind == "stats":
             seen = int(event.get("sync_seen") or 0)
-            required = int(event.get("sync_required") or 7)
+            required = int(event.get("sync_required") or 13)
             process_found = bool(event.get("process_found"))
             connections = int(event.get("connection_count") or 0)
             matched = int(event.get("packets_matched") or 0)
@@ -606,7 +711,7 @@ class PacketExporterWindow(QMainWindow):
             optional_seen = int(event.get("sync_optional_seen") or 0)
             progress = f"{seen}/{required}"
             if "sync_account_seen" in event:
-                progress = f"{int(event['sync_account_seen'])}/12"
+                progress = f"{int(event['sync_account_seen'])}/13"
             elif optional_total:
                 progress = f"{seen + optional_seen}/{required + optional_total}"
             self.status_label.setText(
@@ -645,7 +750,7 @@ class PacketExporterWindow(QMainWindow):
                 if isinstance(coverage, dict):
                     packets = coverage.get("packets") or []
                     decoded = sum(r.get("capture_state") == "partial_decoder_observed" for r in packets)
-                    self.activity_log.append(f"[정리] 계정 데이터 해독 {decoded}/12종")
+                    self.activity_log.append(f"[정리] 계정 데이터 해독 {decoded}/13종")
                     missing = coverage.get("missing_packet_types") or []
                     self._missing_account_packet_types = tuple(
                         int(t) for t in missing if type(t) is int and t > 0
@@ -660,7 +765,7 @@ class PacketExporterWindow(QMainWindow):
                         self.activity_log.append("[확인] 지원소대 장착 소자 참조 검증 실패")
                 if manifest.get("account_extension_export_error"):
                     self.activity_log.append("[정리] 선택 데이터 변환 실패 · 기본 백업 유지")
-                for key, label in (("panel_state", "능력치 상태"), ("equipment_state", "장비 상태")):
+                for key, label in (("panel_state", "능력치 상태"), ("equipment_state", "장비 상태"), ("common_key_copy_links", "공용키 탁본")):
                     state = manifest.get(key)
                     if isinstance(state, dict):
                         status = state.get("status")
@@ -696,7 +801,7 @@ class PacketExporterWindow(QMainWindow):
                     "CSV Exporter와 소녀전선2를 종료합니다."
                 )
             optional = event.get("optional_state")
-            unavailable = [label for key, label in (("panel_state", "능력치 상태"), ("equipment_state", "장비 상태"))
+            unavailable = [label for key, label in (("panel_state", "능력치 상태"), ("equipment_state", "장비 상태"), ("common_key_copy_links", "공용키 탁본"))
                            if isinstance(optional, dict) and key in optional and optional[key] != "written"]
             if unavailable:
                 message += "\n\n추가 CSV 저장 실패: " + ", ".join(unavailable) + "\n기본 ZIP은 저장됐습니다."
@@ -822,12 +927,18 @@ class PacketExporterWindow(QMainWindow):
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.save_debug_checkbox.setEnabled(True)
+        self.local_reference_button.setEnabled(True)
         self.status_label.setText(status)
         if self._quit_after_helper_exit:
             self.start_button.setEnabled(False)
             QTimer.singleShot(250, QApplication.instance().quit)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._updating:
+            # Avoid interrupting the daemon download/staging/recovery worker.
+            event.ignore()
+            self.status_label.setText("업데이트 준비 중 · 완료 후 종료됩니다.")
+            return
         self._closing = True
         if self._capture_active and self._control_path is not None and not self._termination_requested:
             try:

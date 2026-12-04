@@ -4,6 +4,7 @@ import csv
 from .bundle_import import read_bundle, bound_archive_digest
 from .panel_references import read_panel_state, read_static_csv
 from .equipment_state import read_equipment_state
+from .common_key_copy_links import from_bundle as copy_links_from_bundle
 
 
 SIDE_CARS = (('panel_state', '.panel-state.csv'), ('equipment_state', '.equipment-state.csv'))
@@ -15,7 +16,7 @@ def check_backup(path, *, reference_index=None):
         snapshot = baseline() if reference_index is None else load_index(reference_index)
     except (OSError, ValueError):
         return {'schema': 'gf2-backup-preflight-1', 'bundle': 'reference_unavailable',
-                'panel_state': 'not_checked', 'equipment_state': 'not_checked'}
+                'panel_state': 'not_checked', 'equipment_state': 'not_checked', 'common_key_copy_links': 'not_checked'}
     with use_snapshot(snapshot):
         return _check_backup(path)
 
@@ -27,7 +28,7 @@ def _check_backup(path):
     """
     path = Path(path)
     result = {'schema': 'gf2-backup-preflight-1', 'bundle': 'invalid',
-              'panel_state': 'not_checked', 'equipment_state': 'not_checked'}
+              'panel_state': 'not_checked', 'equipment_state': 'not_checked', 'common_key_copy_links': 'not_checked'}
     from .reference_data import ReferenceMismatch
     try:
         bundle = read_bundle(path)
@@ -51,15 +52,16 @@ def _check_backup(path):
             result[key] = 'invalid'
         else:
             result[key] = 'valid'
+    result['common_key_copy_links'] = 'valid' if copy_links_from_bundle(bundle) is not None else 'missing'
     # A concurrent replacement of the base invalidates this combined report.
     try:
         bound_archive_digest(path, bundle)
     except (OSError, ValueError):
-        result.update(bundle='changed_during_check', panel_state='not_checked', equipment_state='not_checked')
+        result.update(bundle='changed_during_check', panel_state='not_checked', equipment_state='not_checked', common_key_copy_links='not_checked')
     return result
 
 
 def exit_code(report):
     if report['bundle'] != 'valid_complete_capture':
         return 8
-    return 0 if all(report[k] == 'valid' for k, _ in SIDE_CARS) else 4
+    return 0 if all(report[k] == 'valid' for k, _ in SIDE_CARS) and report.get('common_key_copy_links') != 'invalid' else 4

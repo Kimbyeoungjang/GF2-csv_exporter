@@ -9,7 +9,7 @@ import errno
 import os
 from pathlib import Path
 
-from .ipc import ipc_root
+from .ipc import ipc_root, open_ipc_fd
 
 
 class SessionBusy(RuntimeError):
@@ -25,8 +25,8 @@ class SessionLock:
     def __enter__(self):
         if self._file is not None:
             raise RuntimeError('lock already acquired')
-        fd = os.open(self.path, os.O_RDWR | (os.O_CREAT if self.create else 0), 0o600)
-        fp = os.fdopen(fd, 'r+b', buffering=0)
+        with open_ipc_fd(self.path, os.O_RDWR | (os.O_CREAT if self.create else 0)) as fd:
+            fp = os.fdopen(os.dup(fd), 'r+b', buffering=0)
         try:
             if os.name == 'nt':
                 import msvcrt

@@ -10,7 +10,10 @@ PROJECT_ROOT = os.path.abspath(os.path.join(SPEC_DIR, os.pardir))
 ENTRY_SCRIPT = os.path.join(SPEC_DIR, "helper_entry.py")
 SRC_DIR = os.path.join(PROJECT_ROOT, "src")
 
-pydivert_datas, pydivert_binaries, pydivert_hidden = collect_all("pydivert")
+pydivert_datas, pydivert_binaries, pydivert_hidden = collect_all("pydivert", filter_submodules=lambda n: n != "pydivert.tests" and not n.startswith("pydivert.tests."), exclude_datas=["tests", "tests/**"])
+# Drop tests from collected data even if a hook changes its glob behavior.
+pydivert_datas = [(src, dest) for src, dest in pydivert_datas
+                  if not dest.replace("\\", "/").startswith("pydivert/tests")]
 # importlib.resources catalogs must be explicitly bundled in frozen builds.
 static_datas = [
     (os.path.join(SRC_DIR, "gfl2_packet_csv", package, "*.csv"),
@@ -27,7 +30,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["PySide6", "mitmproxy"],
+    excludes=["PySide6", "mitmproxy", "pydivert.tests"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

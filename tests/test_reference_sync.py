@@ -203,7 +203,62 @@ def test_semantically_invalid_item_catalog_refused(tmp_path):
     for n,b in baseline().data.items():
         p = source/n; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(b)
     p = source/'static_tables/item_reference.csv'
-    with p.open('ab') as f: f.write(p.read_bytes().splitlines(keepends=True)[1])
+    with p.open('ab') as f: f.write(b'1,1,4,0,\r\n')  # duplicate ID, different rarity
     dest = tmp_path/'pack'; publish(source,dest)
     with pytest.raises(ValueError,match='unsupported reference catalog'):
         sync._validate(dest/'reference_data.json')
+
+
+def _archive_manifest(raw):
+    """Reproduce the v2.27 manifest shape and actual image count, without game assets."""
+    manifest = json.loads(raw)
+    paths = [f'assets/icons/synthetic_reference_image_{i:05d}_default_texture.webp' for i in range(5821)]
+    manifest['bundles'] = {'ui_assets': {'schema_version': 1, 'coverage': 'all',
+        'storage': 'archive_only', 'data_version': manifest['data_version'],
+        'parts': [{'files': paths[i:i+832]} for i in range(0, len(paths), 832)]}}
+    return json.dumps(manifest, separators=(',', ':')).encode()
+
+
+def test_large_archive_only_manifest_updates(tmp_path, monkeypatch, api):
+    e, files, requests, get = api
+    monkeypatch.setattr(sync, 'SEED_INDEX', tmp_path / 'missing')
+    configure(tmp_path)
+    u = BASE + '/manifest.json'
+    files[u] = _archive_manifest(files[u])
+    assert 256 * 1024 < len(files[u]) < sync.MAX_METADATA
+    selected = sync.refresh(tmp_path, get=get)
+    assert selected.status == 'updated' and selected.identity == e['reference_sha256']
+    requests.clear()
+    assert sync.refresh(tmp_path, get=get).status == 'current'
+    assert len(requests) == 4 and not any(u.endswith('.zip') for u in requests)
+
+
+def test_large_manifest_still_validates_approval(tmp_path, api):
+    e, files, requests, get = api
+    configure(tmp_path)
+    u = BASE + '/manifest.json'
+    m = json.loads(_archive_manifest(files[u]))
+    m['exporter_reference']['status'] = 'previous-or-unverified'
+    files[u] = json.dumps(m).encode()
+    result = sync.refresh(tmp_path, get=get)
+    assert result.status == 'fallback' and result.failure_code == 'validation-error'
+    assert requests == [u]
+
+
+def test_manifest_size_limit_and_private_failure_reason(tmp_path, api):
+    configure(tmp_path)
+    def oversized(url, limit):
+        assert limit == sync.MAX_METADATA
+        return b'x' * (limit + 1)
+    result = sync.refresh(tmp_path, get=oversized)
+    assert result.status == 'fallback' and result.failure_code == 'size-limit'
+    assert load_index(result.index).sha256 == result.identity
+    def network(url, limit):
+        raise TimeoutError('private details must not appear')
+    assert sync.refresh(tmp_path, get=network).failure_code == 'network-error'
+
+
+def test_reference_failure_log_uses_fixed_vocabulary():
+    from gfl2_packet_csv.activity_log import safe_activity_text
+    line = '[참조 데이터] 갱신 실패 원인: 응답 용량 제한 초과'
+    assert safe_activity_text(line + '\n[참조 데이터] 갱신 실패 원인: private details') == line + '\n'

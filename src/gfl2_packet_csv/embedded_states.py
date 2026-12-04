@@ -62,7 +62,7 @@ def bound_state_digest(source, bundle_path, bundle, kind):
     return full
 
 
-def write_integrated_backup(bundle, root, expected, manifest_bytes, panel, equipment, dolls, weapons, attachments):
+def write_integrated_backup(bundle, root, expected, manifest_bytes, panel, equipment, dolls, weapons, attachments, *, strict=False):
     """Generate both state members first, publish once; on generation failure keep base backup only."""
     root = Path(root)
     binding = digest(manifest_bytes)
@@ -79,6 +79,8 @@ def write_integrated_backup(bundle, root, expected, manifest_bytes, panel, equip
             meta = json.dumps({'schema': SCHEMA, 'base_manifest_sha256': binding, 'files': extra}, indent=2).encode('utf-8')
             with atomic_output(root/STATE_MANIFEST) as tmp: tmp.write_bytes(meta)
         except (OSError, ValueError):
+            if strict:
+                raise
             write_verified_zip(bundle, root, expected)
         else:
             write_verified_zip(bundle, root, {**expected, **{n:(v['bytes'],v['sha256']) for n,v in extra.items()},

@@ -104,9 +104,9 @@ def fetch_latest_release(repository: str, *, timeout: float = _TIMEOUT_SECONDS) 
     if not isinstance(payload, dict):
         return None
     tag_name = str(payload.get("tag_name") or "").strip()
-    page_url = str(payload.get("html_url") or "").strip()
-    if not tag_name or not page_url or _version_key(tag_name) is None:
+    if not tag_name or _version_key(tag_name) is None:
         return None
+    page_url = f"https://github.com/{repo}/releases/tag/{tag_name}"
     version = tag_name.lstrip("vV")
     expected_asset = f"GFL2-Packet-CSV-Exporter-v{version}-win64.zip"
     assets = payload.get("assets")

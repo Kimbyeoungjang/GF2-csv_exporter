@@ -141,3 +141,18 @@ def helix_mask_projection(value):
     # Unobserved patterns are preserved in the existing value column, but are
     # not promoted into a bit count or a semantic interpretation.
     return None, 'unverified_pattern'
+
+
+def affinity_panel_level(level, xp, status):
+    """Return a usable observed level, not an inferred XP or vow.
+
+    Only a consistent threshold or the observed level-one/absent-XP case
+    is covered by the current panel evidence. Contradictions stay unresolved.
+    """
+    if type(level) is not int or level not in affinity_thresholds():
+        return None
+    if level == 1 and xp is None and status == 'xp_absent':
+        return level
+    if type(xp) is int and status == 'threshold_consistent' and affinity_status({'level': level, 'cumulative_xp': xp}) == status:
+        return level
+    return None

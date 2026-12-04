@@ -11,22 +11,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_release_version_consistency():
     import tomllib
-    assert __version__ == '1.6.0'
+    assert __version__ == '1.6.1'
     assert tomllib.loads((ROOT/'pyproject.toml').read_text())['project']['version'] == __version__
     assert f'APP_VERSION={__version__}' in (ROOT/'start_packet_csv_exporter.bat').read_text()
+    assert update_check.is_newer_version('v1.6.1', '1.6.1-RC36')
+    assert not update_check.is_newer_version('v1.6.1-RC36', '1.6.1')
     assert update_check.is_newer_version('v1.6.0', '1.6.0-RC130')
     assert update_check.is_newer_version('v1.6.0', '1.5.0')
     assert not update_check.is_newer_version('v1.6.0', '1.6.0')
     assert not update_check.is_newer_version('v1.6.0-RC130', '1.6.0')
 
 
-def test_all_twelve_labels_logged(tmp_path):
-    assert set(ACCOUNT_LABELS) == DEFAULT_EXPORT_TYPES and len(set(ACCOUNT_LABELS.values())) == 12
+def test_all_thirteen_labels_logged(tmp_path):
+    assert set(ACCOUNT_LABELS) == DEFAULT_EXPORT_TYPES and len(set(ACCOUNT_LABELS.values())) == 13
     w = fake_window(tmp_path/'events')
     for i, label in enumerate(ACCOUNT_LABELS.values(), 1):
-        w._handle_helper_event({'type':'account_section','label':label,'completed':i,'total':12})
+        w._handle_helper_event({'type':'account_section','label':label,'completed':i,'total':13})
     lines = [c.args[0] for c in w.activity_log.append.call_args_list]
-    assert len(lines) == 12 and '12/12종' in lines[-1]
+    assert len(lines) == 13 and '13/13종' in lines[-1]
     assert all(label in line for label, line in zip(ACCOUNT_LABELS.values(), lines))
 
 
@@ -49,3 +51,10 @@ def test_debug_metadata_only(tmp_path):
 def test_activity_scrubs_direct_identifiers():
     text = safe_activity_text('[오류] Authorization: Bearer SECRET\n[저장] C:\\Users\\private\\x.zip\n[오류] test@example.com 192.0.2.12 9876543210')
     assert all(s not in text for s in ('SECRET','private','test@example.com','192.0.2.12','9876543210'))
+
+
+def test_source_launcher_rejects_outdated_or_mismatched_qt():
+    launcher = (ROOT / 'start_packet_csv_exporter.bat').read_text()
+    assert launcher.count('PySide6.__version__ == shiboken6.__version__') == 2
+    assert launcher.count('>= (6,12,1)') == 2
+    assert 'PySide6-Essentials>=6.12.1,<7' in launcher

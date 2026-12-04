@@ -10,9 +10,11 @@ from .panel_ledger import ledger, index, research_refs, int_or_none
 from .panel_equipment import AFFIX_MAP, panel_parts, equipped_key_scenarios
 from .panel_references import (read_static_csv, read_candidates, emblem_total,
     cooperation, management_for_model, oath_from_affinity, packed_food_candidate,
-    basic_food_state_scenario, read_panel_state, food_stage_values, base_auxiliary_panel, group_catalog, read_doll_food_groups, element_food_projection, affinity_gate_projection, basic_food_metric_stage)
+    basic_food_state_scenario, read_panel_state, food_stage_values, base_auxiliary_panel, group_catalog, read_doll_food_groups, element_food_projection, affinity_gate_projection, basic_food_metric_stage, basic_food_evidence)
 from . import doll_stat_catalog as ds, weapon_property_catalog as wp
 from .panel_state_evidence import absent_helix_evidence, weapon_slot_evidence
+from .doll_growth_catalog import affinity_panel_level, core_model_status, core_models
+from .reference_data import BASELINE_SHA256, current
 
 SCHEMA='gf2-partial-panel-1'
 BASIC=(('attack',2,29),('defense',5,32),('hp',3,30))
@@ -85,7 +87,7 @@ def key_terms(comps,missing,prog,info,stage_scale,keys,*,overlay):
     errors=set(missing)&{'common_key_reference','key_type_or_owner_reference'}
     for col in ('common_uids_present','bond_uids_present'):
         if prog.get(col)!='1':errors.add(col+'_missing')
-    al=int_or_none(prog.get('affinity_level'))
+    al=affinity_panel_level(int_or_none(prog.get('affinity_level')),int_or_none(prog.get('affinity_cumulative_xp')),prog.get('affinity_reference_status'))
     if info.get('bond_keys') and al not in stage_scale:errors.add('bond_scale_missing')
     errors.update(keys['blockers'])
     base=keys['base_raw']; enhanced=keys['overlay_raw_candidate']
@@ -129,6 +131,45 @@ def rank_state(doll, *, scenario=False):
     blockers=[] if scenario and value is not None else ['rank_panel_effect_unverified']
     if value is None and scenario:blockers.append('rank_state_unavailable')
     return {'value_candidate':value,'basis':basis,'rule_blockers':blockers}
+
+# Game 3.0.5388: Lv.40 Zhao Hui locked-core UI explicitly requires Lv.55.
+# Both reviewed reference snapshots were matched against this game version;
+# never extrapolate the gate to an unreviewed future reference snapshot.
+CORE_UNLOCK_LEVEL = 55
+CORE_UNLOCK_REFERENCES = frozenset({BASELINE_SHA256,
+    '9ade73e743e74185d8de9fa71124e2a30235b18060c4dde0d309630d4d0aa3f2'})
+
+
+def core_panel_terms(did, progress, cores, *, scenario=False, doll_level=None):
+    """Core ownership and independent factors; only corroborated locked absence is zero.
+
+    CoreData tuples are attack, defense, HP; LevelUpData fields 3,4,5
+    are attack, HP, defense respectively. The current table has equal factors.
+    """
+    present = progress.get('core_present')
+    model = int_or_none(progress.get('core_model_id'))
+    level = int_or_none(progress.get('core_level'))
+    status = progress.get('core_model_reference_status')
+    def withheld(reason):
+        return tuple(term(basis='core_growth_candidate', blockers=(reason,)) for _ in BASIC)
+    known_gate = current().sha256 in CORE_UNLOCK_REFERENCES
+    below_gate = known_gate and type(doll_level) is int and 1 <= doll_level < CORE_UNLOCK_LEVEL
+    if present == '0' and model is None and level is None and status == 'message_absent' and progress.get('core_slots_present') == '0':
+        if below_gate and did in core_models():
+            return tuple(term(0, 'core_locked_below_level55_screen_candidate') for _ in BASIC)
+        if scenario:
+            return tuple(term(0, 'core_message_absent_zero_hypothesis') for _ in BASIC)
+        return withheld('core_message_absent')
+    if present != '1':
+        return withheld('core_state_unavailable')
+    if status != 'catalog_consistent' or core_model_status(did, {'model_id': model}) != 'catalog_consistent':
+        return withheld('core_model_reference_unverified')
+    factors = wp.level_reference(level)
+    if model not in cores or factors is None:
+        return withheld('core_growth_reference_unavailable')
+    return tuple(term(F(v*f,1000), 'core_growth_candidate')
+                 for v,f in zip(cores[model], (factors[0], factors[2], factors[1]), strict=True))
+
 
 def read_partial_panel(bundle_path, candidate_csv=None, *, panel_state_csv=None, scenario=False, key_overlay=False,
                        weapon_no_panel_effect=False, round_each_affix=True, absent_calibration_base=False,
@@ -175,7 +216,7 @@ def _panel_from_bundle(bundle, state, static, *, scenario=False, key_overlay=Fal
     group_catalog(food)
     scales,love,cores,_,_=growth
     mg,states=state
-    coop,co_error=_safe_account(lambda:cooperation(rows,refs))
+    coop,co_error=_safe_account(lambda:cooperation(rows,refs,assume_absent_stage_one=scenario,allow_stage_invariant=True,allow_corroborated_stage_one=True))
     emblem,em_error=_safe_account(lambda:emblem_total(rows['items.csv'],links,inventory_complete=True))
     aff,_=research_refs(); data,_=ledger(bundle,assume_absent_calibration_base=absent_calibration_base)
     progress=index(rows['doll_progress.csv'],'doll_id'); weapons=index(rows['weapons.csv'],'uid'); keys=equipped_key_scenarios(rows)
@@ -190,9 +231,9 @@ def _panel_from_bundle(bundle, state, static, *, scenario=False, key_overlay=Fal
     results={}
     for doll in rows['dolls.csv']:
         did=int(doll['doll_id']); p=progress[did]; comps,missing,_,info=data[did]; missing=set(missing)
-        w=weapons.get(int_or_none(doll['weapon_uid'])); level=int_or_none(doll['level']); cls=int_or_none(doll['class_stage']); al=int_or_none(p['affinity_level'])
+        w=weapons.get(int_or_none(doll['weapon_uid'])); level=int_or_none(doll['level']); cls=int_or_none(doll['class_stage']); raw_al=int_or_none(p['affinity_level']); xp=int_or_none(p.get('affinity_cumulative_xp')); al=affinity_panel_level(raw_al,xp,p.get('affinity_reference_status'))
         state=states.get(did); oath,obasis=oath_from_affinity(al,state['oath_candidate'] if state else None,scenario=scenario)
-        gate=affinity_gate_projection(al,int_or_none(p.get('affinity_cumulative_xp')),p.get('affinity_reference_status'),state['oath_candidate'] if state else None)
+        gate=affinity_gate_projection(raw_al,xp,p.get('affinity_reference_status'),state['oath_candidate'] if state else None)
         if gate['status']=='conflict':oath,obasis=None,gate['basis']
         elif oath is None and gate['vowed_candidate'] is False and state and state['oath_candidate'] is False:
             oath,obasis=False,gate['basis']+';paired_flag_absence'
@@ -228,11 +269,7 @@ def _panel_from_bundle(bundle, state, static, *, scenario=False, key_overlay=Fal
         rank_rule=rank_context['rule_blockers']
         weapon_rule=[] if w and w.get('rank_reference_status')=='within_observed_positive_range' and (w.get('rank')=='1' or weapon_no_panel_effect and w.get('rank') in ('2','3','4','5','6')) else ['weapon_calibration_unverified']
         rules=rank_rule+weapon_rule
-        core=None
-        if p.get('core_present')=='0':core=(0,0,0)
-        elif p.get('core_present')=='1':
-            cm,cl=int_or_none(p.get('core_model_id')),int_or_none(p.get('core_level')); cr=wp.level_reference(cl) if cl is not None else None
-            if cm in cores and cr is not None:core=tuple(F(v*cr[0],1000) for v in cores[cm])
+        core=core_panel_terms(did,p,cores,scenario=scenario,doll_level=level)
         affinity=Counter()
         if al is not None:
             for (m,l,_),values in aff.items():
@@ -242,24 +279,30 @@ def _panel_from_bundle(bundle, state, static, *, scenario=False, key_overlay=Fal
             clsrefs=[ds.class_reference(did,s) for s in range(1,cls+1)] if cls is not None and 0<=cls<=5 else None
             dv=ceil(F(prop('doll_base',c)*scales[level][1][i],1000))+sum(x.property.value(c) or 0 for x in clsrefs) if dknown and level in scales and clsrefs is not None and all(x is not None for x in clsrefs) and 'class' not in missing else None
             wv=ceil(F(prop('weapon_base',c)*scales[wl][1][i],1000)) if wb and wl in scales else None
-            # Food attack is separately identified in non-absent packed field; other groups remain unresolved.
+            # Observed basic food slots have independent stage candidates.
             stage=basic_food_metric_stage(packed,name)
             single=[0,0,0]
             if stage is not None:single[i]=stage
             foodval=fv[i] if fv is not None else (food_stage_values(food,single)[i] if stage is not None else None)
+            food_status=packed.get('status') if packed else 'unavailable'
+            if foodval is None:
+                food_basis={'field_absent':'food_field_absent','unavailable':'food_state_unavailable'}.get(food_status,'food_slot_unmapped')
+            else:
+                food_basis='food_absent_zero_hypothesis' if food_status=='field_absent' else 'basic_food_byte_candidate'
+                food_basis=basic_food_evidence(food,packed,name,did,foodval) or food_basis
             flat={'doll':term(dv,'growth_and_class_candidate'),'weapon':term(wv,'weapon_growth_candidate'),
                   'helix':helix_term(prop('helix_bit_candidate',c),c,'helix_mask_candidate'),
                   'keys':term(0,'keys_modeled_as_rates'), 'parts':parts[c],
                   'affinity':val(affinity[c],al is not None and 'affinity' not in missing,'affinity_cap5_candidate','affinity_state_missing'),
-                  'remolding':term(core[i] if core is not None else None,'core_growth_candidate'),
+                  'remolding':core[i],
                   'management':term(mgv[i] if mgv is not None else None,'management_packet_field_candidate', (mg_error,) if mgv is None else ()),
-                  'food':term(foodval,'food_explicit_scenario' if fv is not None else 'basic_food_byte_candidate' if stage is not None else 'food_slot_unmapped'),
+                  'food':term(foodval,food_basis,(food_basis,) if foodval is None else ()),
                   'oath':term(0,'oath_rate_only_model'),'cooperation':term(0,'cooperation_rate_only_model')}
             rates={k:term(0,'no_rate_in_current_panel_model') for k in flat}
             rates.update(weapon=val(ratio('weapon_base',bc),wb,'weapon_base_reference','weapon_state_missing'),
                          helix=helix_term(ratio('helix_bit_candidate',bc)+ratio('helix_bonus_fixed_unlocked_highest_candidate',bc),bc,'helix_highest_threshold_candidate'),
                          keys=kt[bc],parts=parts[bc],oath=term(5 if oath else 0,obasis) if oath is not None else term(basis=obasis,blockers=('oath_state_missing',)),
-                         cooperation=term(coop['bonus_pp'][i] if coop else None,coop['status'] if coop else '',(co_error,) if not coop else ()))
+                         cooperation=term(coop['bonus_pp'][i] if coop else None,coop['status'] if coop else '',(co_error,) if not coop else ('special_amplification_stage_unobserved',) if coop['bonus_pp'][i] is None else ()))
             e=term(emblem[i] if emblem is not None else None,'stage_reward_property_join',(em_error,) if emblem is None else ())
             metrics[name]=primary_projection(flat,rates,e,rules)
         for name,c in (('crit_pp',9),('crit_damage_pp',10)):
@@ -267,15 +310,15 @@ def _panel_from_bundle(bundle, state, static, *, scenario=False, key_overlay=Fal
                'weapon':val(ratio('weapon_base',c),wb,'weapon_base_reference','weapon_state_missing'),
                'helix':helix_term(ratio('helix_bit_candidate',c)+ratio('helix_bonus_fixed_unlocked_highest_candidate',c),c,'helix_highest_threshold_candidate'),
                'keys':kt[c],'parts':parts[c]}
-            if c==10:t['cooperation']=term(coop['crit_damage_pp'] if coop else None,coop['status'] if coop else '',(co_error,) if not coop else ())
+            if c==10:t['cooperation']=term(coop['crit_damage_pp'] if coop else None,coop['status'] if coop else '',(co_error,) if not coop else ('special_amplification_stage_unobserved',) if coop['crit_damage_pp'] is None else ())
             m=combine(t); m['unresolved_rules']=rules.copy(); m['total_candidate']=m['value'] if not rules else None
             if m['value'] is not None and rules:m['status']='rule_unresolved'
             metrics[name]=m
         results[did]={'metrics':metrics,'base_auxiliary_panel':aux,'food_state_candidate':packed,'oath_basis':obasis,'affinity_gate_candidate':gate,'rank_state_candidate':rank_context,
                       'helix_absence_context':helix_context,'weapon_slot_context':slot_context,
-                      'element_food_candidate':element_food_projection(food,packed,food_groups.get(did),scenario=scenario),
+                      'element_food_candidate':element_food_projection(food,packed,food_groups.get(did),scenario=scenario,model_id=did),
                       'scope':'modeled_out_of_combat_panel_not_verified'}
     counts={name:dict(Counter(r['metrics'][name]['status'] for r in results.values())) for name in (*[x[0] for x in BASIC],'crit_pp','crit_damage_pp')}
     return {'schema':SCHEMA,'bundle_sha256':bundle.archive_sha256,'mode':'explicit_scenario' if scenario else 'partial_no_opt_in_scenarios',
             'confirmed_final_values':0,'options':{'scenario':scenario,'key_overlay':key_overlay,'weapon_no_panel_effect':weapon_no_panel_effect,'round_each_affix':round_each_affix,'absent_calibration_base':absent_calibration_base,'assume_absent_slots_empty':assume_absent_slots_empty},'metric_status_counts':counts,'doll_count':len(results),
-            'cooperation_property_new_raw_candidate':coop['property_new_raw'] if coop else None,'private_results':results}
+            'cooperation_property_new_raw_candidate':coop['property_new_raw'] if coop else None,'cooperation_stage_evidence':coop['slots'] if coop else [],'private_results':results}

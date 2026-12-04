@@ -40,7 +40,7 @@ class LoginSyncState:
     # Full-backup callers wait for all 12 observed domains before early stop.
     wait_for_optional: bool = False
 
-    def observe(self, payload_counts: Mapping[int, int], now: float) -> str | None:
+    def observe(self, payload_counts: Mapping[int, int], now: float, *, ready_types=None) -> str | None:
         """Observe counters and return one terminal lifecycle event.
 
         Events:
@@ -62,12 +62,20 @@ class LoginSyncState:
         if known_total > self.last_known_total:
             self.last_known_at = now
         self.last_known_total = known_total
-        self.seen_types.update(current_seen)
+        if ready_types is None:
+            self.seen_types.update(current_seen)
+        else:
+            self.seen_types = self.required_types.intersection(ready_types)
+            if not self.required_types.issubset(self.seen_types):
+                self.all_required_at = None
         optional_total = sum(int(payload_counts.get(t, 0) or 0) for t in self.optional_types)
         if optional_total > self.last_optional_total:
             self.last_optional_at = now
         self.last_optional_total = optional_total
-        self.seen_optional.update(t for t in self.optional_types if int(payload_counts.get(t, 0) or 0) > 0)
+        if ready_types is None:
+            self.seen_optional.update(t for t in self.optional_types if int(payload_counts.get(t, 0) or 0) > 0)
+        else:
+            self.seen_optional = self.optional_types.intersection(ready_types)
         if self.required_types.issubset(self.seen_types) and self.all_required_at is None:
             self.all_required_at = now
 
@@ -94,7 +102,7 @@ class LoginSyncState:
         # may continue indefinitely after login, so requiring another quiet
         # window here can leave a 5/7 or 6/7 capture running forever.
         if self.started_at is not None and now - self.started_at >= self.incomplete_timeout_seconds:
-            if self.required_types.issubset(self.seen_types):
+            if self.required_types.issubset(self.seen_types) and optional_ready:
                 # All essential domains exist. Do not discard a valid backup
                 # solely because optional traffic prevented a quiet window.
                 self.completed_at_deadline = True

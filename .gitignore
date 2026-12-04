@@ -57,3 +57,21 @@ Thumbs.db
 equipment_user.json
 manifest.json
 !tests/fixtures/manifest.json
+
+# Local dependency audit evidence
+/*-osv-review.json
+
+/.gf2-build-*/
+/.gf2-build.lock
+
+# Private developer materials and local release evidence
+/internal/
+/reference_test_data/
+/redistribution-review.json
+/osv-audit.json
+/third_party_notices/
+/account-import-source/
+
+# One-command release workflow (local review records and temporary workspace)
+/.gf2-release.lock
+/.gf2-release-*/

@@ -7,14 +7,14 @@ from __future__ import annotations
 import csv, hashlib, io, json, zipfile, os, zlib, lzma
 from collections import defaultdict, Counter
 from dataclasses import dataclass, field
-from .dataset_catalog import HEADERS, KEYS, CORE_HEADERS, CORE_PACKETS, _csv_info
+from .dataset_catalog import HEADERS, KEYS, CORE_HEADERS, CORE_PACKETS, _csv_info, contract_headers
 from .account_csv import OPTIONAL_FILES, SECTION_FILES, CSV_SCHEMA, deserialize
 from .support_integrity import build_support_audit
 from .account_extension import SCHEMA, VERSION, TYPES
 from .key_catalog import project as key_projection, audit as key_audit
 from .key_evolution import validate_row as validate_evolution_row
 from .item_catalog import validate_row as validate_item_row
-from .account_export_scope import DEFAULT_EXPORT_TYPES, CORE_ACCOUNT_TYPES, account_packet_coverage
+from .account_export_scope import DEFAULT_EXPORT_TYPES, LEGACY_EXPORT_TYPES, CORE_ACCOUNT_TYPES, MANAGEMENT_TYPE, account_packet_coverage
 from .equipment_owner_links import FILE as OWNER_FILE
 from .attachment_affixes import validate_rows
 from .progress_snapshot import validate_projection, GROUPS_FILE, ENTRIES_FILE, PROGRESS_FILES
@@ -35,7 +35,9 @@ from .skill_strategy_order import movement_projection
 
 from .skill_parameters import validate as validate_param
 
-CONTRACT = 35
+CONTRACT = 36
+SUPPORTED_CONTRACTS = (35, 36)
+from .common_key_copy_links import FILE as COPY_FILE, validate_rows as validate_copy_rows
 MAX_MEMBER = 24 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
 MAX_ROWS = 200_000
@@ -120,24 +122,28 @@ def _same_json(a, b):
 
 def _validate_coverage(manifest):
     coverage = manifest['account_packet_coverage']
+    version = coverage['schema_version']
+    _require(type(version) is int and version in (1, 2), 'unsupported coverage schema')
+    scope = LEGACY_EXPORT_TYPES if version == 1 else DEFAULT_EXPORT_TYPES
+    _require(manifest.get('packet_export_scope') == f'account_{len(scope)}_only', 'packet scope mismatch')
     packets = coverage['packets']
     ids = [p['packet_id'] for p in packets]
     _require(all(type(n) is int for n in ids) and len(ids)==len(set(ids))
-             and set(ids)==DEFAULT_EXPORT_TYPES, 'invalid packet coverage inventory')
+             and set(ids)==scope, 'invalid packet coverage inventory')
     def counts(name):
         data = manifest[name]
-        _require(isinstance(data, dict) and all(k in {str(n) for n in DEFAULT_EXPORT_TYPES}
+        _require(isinstance(data, dict) and all(k in {str(n) for n in scope}
                  and type(v) is int and v >= 0 for k,v in data.items()), 'invalid packet counters')
         return {int(k):v for k,v in data.items()}
     received, errors = counts('payload_counts'), counts('decode_errors')
     success = {p['packet_id'] for p in packets if p['core_decoder']=='observed'}
-    _require(success <= CORE_ACCOUNT_TYPES and all(received.get(n,0)>0 for n in success),
+    _require(success <= (CORE_ACCOUNT_TYPES | ({MANAGEMENT_TYPE} if version == 2 else set())) and all(received.get(n,0)>0 for n in success),
              'invalid core decoder observation')
     _require(all(not count or received.get(n,0)>0 for n,count in errors.items()), 'decode error without received packet')
     expected = account_packet_coverage(received,errors,success,manifest['account_extension_status'],
-        progress_snapshot_status=manifest['progress_snapshot_10833']['status'])
+        progress_snapshot_status=manifest['progress_snapshot_10833']['status'], schema_version=version)
     _require(_same_json(coverage,expected), 'inconsistent packet coverage')
-    return packets, expected['all_12_decoded_without_error']
+    return packets, expected[f'all_{len(scope)}_decoded_without_error']
 
 
 def _validate_extension_metadata(manifest, extension, extfiles, catalog, packets):
@@ -475,8 +481,9 @@ def read_bundle(source, *, allow_partial=False):
             from .reference_data import require_manifest
             require_manifest(manifest)
             embedded, state_binding = read_embedded_states(z, manifest_bytes, set(names))
-            _require(manifest['schema_id']=='gfl2-user-csv-backup' and type(manifest['schema_version']) is int and manifest['schema_version']==1 and type(manifest['account_data_contract']) is int and manifest['account_data_contract']==CONTRACT,'unsupported account contract')
-            catalog=manifest['datasets']; _require(set(catalog)==set(HEADERS),'invalid dataset inventory')
+            _require(manifest['schema_id']=='gfl2-user-csv-backup' and type(manifest['schema_version']) is int and manifest['schema_version']==1 and type(manifest['account_data_contract']) is int and manifest['account_data_contract'] in SUPPORTED_CONTRACTS,'unsupported account contract')
+            catalog=manifest['datasets']; _require(set(catalog)==set(contract_headers(manifest['account_data_contract'])),'invalid dataset inventory')
+            _require(manifest['account_data_contract'] != 36 or COPY_FILE in names, 'missing copy observation dataset')
             _require(all(type(d['present']) is bool for d in catalog.values()),'invalid dataset presence flag')
             _require({n for n,d in catalog.items() if d['present']}==set(names)-{'manifest.json'}-STATE_MEMBERS,'manifest/file inventory mismatch')
             raw={}; rows={}
@@ -490,6 +497,17 @@ def read_bundle(source, *, allow_partial=False):
                 raw[n]=b; rows[n]=list(csv.DictReader(io.StringIO(b.decode('utf-8-sig'),newline='')))
         packets, complete = _validate_coverage(manifest)
         _require(allow_partial or complete,'partial capture requires explicit permission')
+        if complete and manifest['account_packet_coverage']['schema_version'] == 2:
+            _require(bool(embedded), 'complete 13-domain backup lacks integrated state')
+            panel_rows = list(csv.DictReader(io.StringIO(embedded['panel_state'].decode('utf-8-sig'), newline='')))
+            levels = {row.get('management_stage_candidate') for row in panel_rows}
+            _require(len(panel_rows) == len(rows['dolls.csv']) and bool(panel_rows) and
+                     {row.get('doll_id') for row in panel_rows} == {row['doll_id'] for row in rows['dolls.csv']} and
+                     len(levels) == 1 and next(iter(levels)) in {str(i) for i in range(1, 37)},
+                     'complete backup lacks consistent management observation')
+        if COPY_FILE in rows:
+            validate_copy_rows(rows[COPY_FILE], rows['common_keys.csv'])
+            _require(catalog[COPY_FILE]['status']=='observed_projection', 'invalid copy observation dataset status')
         extfiles={n:b for n,b in raw.items() if n in OPTIONAL_FILES}
         _require(set(manifest.get('account_csv_files',[]))==set(extfiles),'extension file inventory mismatch')
         dolls=_indexed(rows['dolls.csv'],('doll_id',)); weapons=_indexed(rows['weapons.csv'],('uid',)); attachments=_indexed(rows['attachments.csv'],('uid',)); common=_indexed(rows['common_keys.csv'],('uid',)); items=_indexed(rows['items.csv'],('item_id',)); remolds=_indexed(rows.get('remolding_details.csv',[]),('uid',))

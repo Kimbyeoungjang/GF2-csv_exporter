@@ -37,7 +37,7 @@ def test_corrupt_deflate_is_normal_invalid_backup(tmp_path):
 def test_offline_generator_uses_separate_namespace(tmp_path):
     builder = load_builder()
     target = tmp_path / 'offline'
-    assert builder.generate(target) == 57
+    assert builder.generate(target) == 58
     package = target / 'src' / 'gf2_account_import'
     for name in ('capture','gui','helper','collector','update_engine','cli','diagnostics'):
         assert not (package / f'{name}.py').exists()

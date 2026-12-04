@@ -22,7 +22,7 @@ def is_windows_admin() -> bool:
     if os.name != "nt":
         return False
     try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        return bool(ctypes.WinDLL("shell32.dll", winmode=0x800).IsUserAnAdmin())
     except Exception:
         return False
 

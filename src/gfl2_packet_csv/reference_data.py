@@ -143,8 +143,18 @@ def load_pack(path, expected_sha256):
             header = next(reader, None)
             if not header or header != next(rows(base[name]), None):
                 raise ValueError('reference CSV header mismatch')
-            if any(len(r) != len(header) for r in reader):
+            records = [tuple(row) for row in reader]
+            if any(len(r) != len(header) for r in records):
                 raise ValueError('reference CSV row width mismatch')
+            if not records or len(records) != len(set(records)):
+                raise ValueError('reference CSV empty or duplicate rows')
+            if name == 'static_tables/property_field_names.csv':
+                original = rows(base[name])
+                next(original)
+                if set(records) != {tuple(row) for row in original}:
+                    raise ValueError('unsupported static property namespace')
+            if Path(name).name.startswith('protocol_') and body != base[name]:
+                raise ValueError('unsupported protocol policy')
         return snap
     except (zipfile.BadZipFile, RuntimeError, UnicodeError, csv.Error, TypeError, KeyError, EOFError, zlib.error, lzma.LZMAError, OverflowError) as exc:
         raise ValueError('invalid reference pack') from exc

@@ -6,6 +6,7 @@ Review any flagged source locally; never print the matching secret value.
 from pathlib import Path
 import argparse
 import re
+import runpy
 import stat
 import sys
 import zipfile
@@ -45,7 +46,9 @@ def scan_text(name, text):
 
 def collect(root=ROOT):
     root = Path(root)
+    runpy.run_path(str(root / "packaging/release_identity.py"))["release_version"](root)
     paths = [root / n for n in sorted(ROOT_FILES) if (root / n).exists()]
+    paths.append(root / 'packaging/windows-build-lock.txt')
     for folder, extensions in (('packaging', {'.py', '.spec'}),
                                ('tests', {'.py'}), (PACKAGE, {'.py'})):
         directory = root / folder

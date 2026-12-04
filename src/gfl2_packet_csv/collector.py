@@ -14,6 +14,7 @@ from .atomic_output import atomic_output, write_verified_zip
 from .dataset_catalog import build_catalog, CORE_HEADERS
 from .key_catalog import project as key_projection, audit as key_audit
 from .item_catalog import FIELDS as ITEM_FIELDS, projection as item_projection
+from .common_key_copy_links import observe_field6, project as project_copy_links, FILE as COPY_FILE, HEADERS as COPY_HEADERS
 from .key_evolution import FIELDS as EVOLUTION_FIELDS, projection as evolution_projection
 from .attachment_affixes import FILE as AFFIX_FILE, HEADERS as AFFIX_HEADERS, project_inventory, validate_rows
 from .doll_growth_catalog import class_projection, rank_projection
@@ -33,7 +34,7 @@ from .panel_state import PanelObservations
 from .equipment_state import EquipmentObservations
 from .account_extension import ExtensionCollector
 from .account_csv import serialize, OPTIONAL_FILES, CSV_SCHEMA
-from .account_export_scope import DEFAULT_EXPORT_TYPES, CORE_ACCOUNT_TYPES, account_packet_coverage
+from .account_export_scope import DEFAULT_EXPORT_TYPES, CORE_ACCOUNT_TYPES, MANAGEMENT_TYPE, account_packet_coverage
 from .support_integrity import build_support_audit
 from .formation_slots import (decode_saved_formations, export_saved_formations,
     FILES as FORMATION_FILES, HEADERS as FORMATION_HEADERS)
@@ -328,6 +329,12 @@ class PacketCollector:
                 self.decode_errors[payload_type] = self.decode_errors.get(payload_type, 0) + 1
             if decoded_ok:
                 self.panel_observations.observe(payload_type, raw)
+                if payload_type == MANAGEMENT_TYPE:
+                    if self.panel_observations.management_conflict or self.panel_observations.management_stage is None:
+                        self.core_success_types.discard(payload_type)
+                        self.decode_errors[payload_type] = self.decode_errors.get(payload_type, 0) + 1
+                    else:
+                        self.core_success_types.add(payload_type)
                 self.equipment_observations.observe(payload_type, raw)
                 if payload_type in CORE_ACCOUNT_TYPES:
                     self.core_success_types.add(payload_type)
@@ -352,6 +359,20 @@ class PacketCollector:
                         self.progress_status = "invalid"
         if self.on_payload is not None and (payload_type not in KNOWN_ACCOUNT_TYPES or decoded_ok):
             self.on_payload(payload_type)
+
+    def capture_readiness(self):
+        """Raw counts drive quiet timing; only successful current decodes drive completion."""
+        with self._data_lock:
+            # Use the same cross-domain reference checks as final export.
+            # An individually decoded section can still be inconsistent with
+            # the current owned inventory or support-chip snapshot.
+            extension_status = self.extension.document(
+                doll_ids=self.dolls, remolding_uids=self.remoldings)['status']
+            coverage = account_packet_coverage(self.payload_counts, self.decode_errors,
+                self.core_success_types, extension_status,
+                progress_snapshot_status=self.progress_status)
+            return dict(self.payload_counts), {r['packet_id'] for r in coverage['packets']
+                if r['capture_state'] == 'partial_decoder_observed'}
 
     def _preserve_unmapped_scalars(self, packet_type: int, record_id: int, fields) -> None:
         """Preserve selected unknown wire fields without guessing their semantics.
@@ -561,7 +582,12 @@ class PacketCollector:
                 for field in UNMAPPED_WIRE_FIELDS[COMMON_KEYS]:
                     self.unmapped_fields.pop((COMMON_KEYS, uid, field), None)
             self._preserve_unmapped_scalars(COMMON_KEYS, uid, fields)
-            self.common_keys[uid] = {"uid": uid, "key_id": key_id, "evolution_candidate": _first_int(fields, 4, None)}
+            observation = observe_field6(fields)
+            # Repeated/conflicting observations are not proof of a current link.
+            # Do not retain an earlier link when the record changes within a capture.
+            if previous is not None and previous["key_id"] == key_id and previous.get("copy_observation") != observation:
+                observation = ('unrecognized', ())
+            self.common_keys[uid] = {"uid": uid, "key_id": key_id, "evolution_candidate": _first_int(fields, 4, None), "copy_observation": observation}
 
     def _decode_items(self, data: bytes) -> None:
         seen = set()
@@ -653,6 +679,7 @@ class PacketCollector:
             kind, status = key_projection(row["key_id"])
             key_rows.append({"uid":row["uid"], "key_id":row["key_id"], "key_type":kind, "key_type_reference_status":status, **dict(zip(EVOLUTION_FIELDS, evolution_projection(row["key_id"], row.get("evolution_candidate"))))})
         self._write_csv("common_keys.csv", CORE_HEADERS["common_keys.csv"], key_rows)
+        self._write_csv(COPY_FILE, COPY_HEADERS, project_copy_links(self.common_keys, COMMON_KEYS in self.core_success_types and not self.decode_errors.get(COMMON_KEYS)))
         self._write_csv("items.csv", CORE_HEADERS["items.csv"], [
             {**self.items[k], **dict(zip(ITEM_FIELDS, item_projection(k)))} for k in sorted(self.items)])
         # Unknown wire fields can include identifiers and opaque contents.
@@ -770,7 +797,7 @@ class PacketCollector:
         from .reference_data import current
         manifest = {
             "reference_data": current().metadata(),
-            "account_data_contract": 35,
+            "account_data_contract": 36,
             "additional_doll_details": detail_meta,
             "additional_doll_observation": additional_meta,
             "talent_key_reference_audit": key_audit(extension_doc if not extension_export_error else None, self.common_keys, inventory_available=(COMMON_KEYS in self.core_success_types and not self.decode_errors.get(COMMON_KEYS))),
@@ -808,7 +835,7 @@ class PacketCollector:
             "weapon_slot_observations": weapon_observation_meta,
             "saved_formation_slots": formation_meta,
             "core_unknown_field_audit": core_field_audit,
-            # The public backup includes only the 12 account packet types,
+            # The public backup includes only the 13 account packet types,
             # independently of debug diagnostic state.
             "payload_counts": {str(k): v for k, v in sorted(self.payload_counts.items())
                                if k in DEFAULT_EXPORT_TYPES},
@@ -817,7 +844,7 @@ class PacketCollector:
             "account_packet_coverage": account_packet_coverage(
                 self.payload_counts, self.decode_errors, self.core_success_types,
                 extension_status, progress_snapshot_status=self.progress_status),
-            "packet_export_scope": "account_12_only",
+            "packet_export_scope": "account_13_only",
             # Domain status is metadata only: no UIDs or payload bytes.
             "account_extension_status": extension_status,
             "account_extension_export_error": extension_export_error,
@@ -834,10 +861,9 @@ class PacketCollector:
         if extra_csvs:
             manifest["account_csv_schema"] = CSV_SCHEMA
             manifest["account_csv_files"] = sorted(extra_csvs)
-        # A seven-domain transport completion is not a twelve-domain account
-        # completion. Never overwrite the previous complete backup when the
+        # Receipt is not successful account decoding. Never overwrite the previous complete backup when the
         # final export reveals missing or invalid extension/core data.
-        if reason == "login_sync" and not manifest["account_packet_coverage"]["all_12_decoded_without_error"]:
+        if reason == "login_sync" and not manifest["account_packet_coverage"]["all_13_decoded_without_error"]:
             manifest["export_reason"] = "login_sync_incomplete"
             bundle_name = "gfl2_user_csv_partial.zip"
             bundle_dir = self.output_dir
@@ -852,7 +878,7 @@ class PacketCollector:
         bundle = bundle_root / safe_bundle_name
         compatible = (
             "dolls.csv", "weapons.csv", "attachments.csv", "common_keys.csv", "items.csv",
-            "manifest.json",
+            "manifest.json", COPY_FILE,
         )
         members = compatible + affix_files + formation_files + owner_files + dorm_files + additional_files + tuple(sorted(extra_csvs)) + ((WEAPON_OBS_FILE,) if weapon_observations else ()) + (PROGRESS_FILES if snapshot is not None else ())
         manifest["datasets"] = build_catalog(self.output_dir, members, manifest)
@@ -865,12 +891,13 @@ class PacketCollector:
                            if name == 'manifest.json' else
                            (manifest['datasets'][name]['bytes'], manifest['datasets'][name]['sha256']))
                     for name in members}
-        if integrated_states and manifest['export_reason'] == 'login_sync':
+        if manifest['export_reason'] == 'login_sync':
             from .embedded_states import write_integrated_backup
             state_status = write_integrated_backup(bundle, self.output_dir, expected, manifest_bytes,
-                self.panel_observations, self.equipment_observations, self.dolls, self.weapons, self.attachments)
+                self.panel_observations, self.equipment_observations, self.dolls, self.weapons, self.attachments, strict=True)
             manifest.update(state_status)
             manifest['bundle'] = str(bundle)
+            manifest['common_key_copy_links'] = {'status': 'written', 'member': COPY_FILE}
             return manifest
         write_verified_zip(bundle, self.output_dir, expected)
         manifest["bundle"] = str(bundle)
@@ -887,6 +914,8 @@ class PacketCollector:
                 manifest['equipment_state'] = {'status':'written','file':str(path)}
             except (OSError, ValueError):
                 manifest['equipment_state'] = {'status':'unavailable'}
+        if manifest['export_reason'] == 'login_sync':
+            manifest['common_key_copy_links'] = {'status': 'written', 'member': COPY_FILE}
         return manifest
 
     def _write_csv(self, name: str, fields: list[str], rows: list[dict[str, Any]]) -> None:

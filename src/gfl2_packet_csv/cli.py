@@ -59,11 +59,11 @@ def _capture(process_name: str, output: Path, *, debug: bool = False) -> int:
     if diag:
         diag.finalize(payload_counts=collector.payload_counts,
                       framing_stats=collector.framing_diagnostics(), reason="capture_finished")
-    if not manifest["account_packet_coverage"]["all_12_decoded_without_error"]:
+    if not manifest["account_packet_coverage"]["all_13_decoded_without_error"]:
         print("Partial account ZIP:", Path(manifest["bundle"]).name)
         return 8
     print("Account export complete:", manifest["counts"])
-    for key in ("panel_state", "equipment_state"):
+    for key in ("panel_state", "equipment_state", "common_key_copy_links"):
         print(f"{key}: {manifest.get(key, {}).get('status', 'unavailable')}")
     return 0
 

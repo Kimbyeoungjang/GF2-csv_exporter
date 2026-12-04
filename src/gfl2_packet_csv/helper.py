@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -10,7 +11,8 @@ from .capture import PassivePacketCapture, is_windows_admin
 from .collector import PacketCollector, KNOWN_ACCOUNT_TYPES, DOLLS, REMOLDINGS, FORMATIONS, WEAPONS, ATTACHMENTS, COMMON_KEYS, ITEMS
 from .account_export_scope import DEFAULT_EXPORT_TYPES, ACCOUNT_LABELS
 from .debug_policy import optional_debug_recorder
-from .ipc import IpcEventWriter, read_control
+from .ipc import IpcEventWriter, read_control, validate_session_paths
+from .helper_output import validate_frozen_output
 from .lifecycle import LoginSyncState
 from .session_lock import SessionBusy, capture_lock, owner_alive
 
@@ -118,10 +120,10 @@ def _run_helper_locked(process_name: str, output_dir: Path, bundle_dir: Path, ev
     output_dir.mkdir(parents=True, exist_ok=True)
     bundle_dir.mkdir(parents=True, exist_ok=True)
     collector = PacketCollector(output_dir, bundle_dir=bundle_dir)
-    writer.emit("log", message="[준비] 게임 연결 및 계정 데이터 12종 수집 대기")
+    writer.emit("log", message="[준비] 게임 연결 및 계정 데이터 13종 수집 대기")
     writer.emit("log", message="[설정] 선택적 디버그 정보: " + ("저장" if save_debug else "저장 안 함"))
     debug_recorder = optional_debug_recorder(output_dir, enabled=save_debug)
-    lifecycle = LoginSyncState(wait_for_optional=True)
+    lifecycle = LoginSyncState(required_types=DEFAULT_EXPORT_TYPES, optional_types=frozenset(), wait_for_optional=True)
     observed_counts: dict[int, int] = {}
     observed_lock = threading.Lock()
     stop_event = threading.Event()
@@ -238,14 +240,15 @@ def _run_helper_locked(process_name: str, output_dir: Path, bundle_dir: Path, ev
                 continue
 
 
-            event = lifecycle.observe(observed_snapshot(), time.monotonic())
+            raw_counts, ready_types = collector.capture_readiness()
+            event = lifecycle.observe(raw_counts, time.monotonic(), ready_types=ready_types)
             emit_stats()
             if event == "login_complete":
                 if set_terminal("complete"):
                     if lifecycle.completed_at_deadline:
                         writer.emit("log", message="필수 데이터 수집 완료 · 제한시간 종료 · 백업 검증 및 저장 중…")
                     else:
-                        writer.emit("log", message="계정 데이터 12종 수신 완료 · 백업 검증 및 저장 중…")
+                        writer.emit("log", message="계정 데이터 13종 수신 완료 · 백업 검증 및 저장 중…")
                 return
             if event == "login_incomplete":
                 if set_terminal("incomplete", missing=list(lifecycle.missing_types)):
@@ -308,7 +311,7 @@ def _run_helper_locked(process_name: str, output_dir: Path, bundle_dir: Path, ev
             debug_bundle=str(debug_manifest.get("bundle") or ""),
             counts=manifest.get("counts") or {},
             optional_state={key: manifest.get(key, {}).get("status", "unavailable")
-                            for key in ("panel_state", "equipment_state")},
+                            for key in ("panel_state", "equipment_state", "common_key_copy_links")},
         )
 
         # The normal GUI shows the completion message first, then writes the
@@ -388,6 +391,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    try:
+        validate_session_paths(Path(args.event_file), Path(args.control_file), args.owner_lease)
+    except OSError:
+        # Never write an error to an unvalidated, caller-supplied path.
+        return 12
+    if getattr(sys, "frozen", False):
+        try:
+            validate_frozen_output(Path(sys.executable), Path(args.output), Path(args.bundle_dir))
+        except OSError:
+            IpcEventWriter(Path(args.event_file)).emit("error", message="저장 폴더 검증 실패 · 설치 위치를 확인하세요.")
+            return 13
     if args.reference_index is not None or args.reference_sha256 is not None:
         from .reference_data import baseline, load_index, select_process_snapshot
         try:

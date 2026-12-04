@@ -12,6 +12,7 @@ from .bundle_import import read_bundle
 from .equipment_graph_audit import audit_equipment_graph
 from .common_key_enhancement_catalog import copy_catalog
 from .key_catalog import catalog as key_catalog
+from .doll_growth_catalog import affinity_panel_level
 
 
 @lru_cache(maxsize=1)
@@ -132,7 +133,9 @@ def affinity_oath_lower_bound(bundle):
         did=int(r['doll_id']); level=int(r['affinity_level']) if r['affinity_level'] else None
         if did not in dolls or did in seen:raise ValueError('unexpected doll progress row')
         seen.add(did)
-        yes=level is not None and 6<=level<=9
+        xp=int(r['affinity_cumulative_xp']) if r.get('affinity_cumulative_xp') else None
+        usable=affinity_panel_level(level,xp,r.get('affinity_reference_status'))
+        yes=usable is not None and 6<=usable<=9
         out.append({'doll_id':did,'vowed':True if yes else None,
                     'status':'affinity_prerequisite' if yes else 'not_determined'})
     if seen!=dolls:raise ValueError('incomplete doll progress')

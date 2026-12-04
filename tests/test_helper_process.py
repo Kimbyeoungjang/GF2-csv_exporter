@@ -41,7 +41,7 @@ def fake_window(path, *, exited=False, now=1, events=None):
     w._terminal_status=None; w._backup_saved=False; w._wait_error_reported=False; w._helper_started_at=0
     w._capture_ready=False; w._cancel_requested=False; w._startup_timeout_reported=False; w._exit_read_errors=0
     w._quit_after_helper_exit=False; w._completion_ack_sent=False
-    for name in ('activity_log','status_label','start_button','stop_button','save_debug_checkbox','_ipc_timer','_save_session_log','_cancel_capture'):
+    for name in ('activity_log','status_label','start_button','stop_button','save_debug_checkbox','local_reference_button','_ipc_timer','_save_session_log','_cancel_capture'):
         setattr(w,name,Mock())
     if events is not None: w._handle_helper_event=events
     return w
